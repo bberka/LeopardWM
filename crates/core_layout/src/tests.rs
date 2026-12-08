@@ -435,6 +435,47 @@ mod tests {
     }
 
     #[test]
+    fn fit_unfocused_shrinks_clipped_column_and_restores_on_focus() {
+        let viewport = Rect::new(0, 0, 1000, 600);
+        let build = |fit: bool| {
+            let mut ws = Workspace::with_gaps(10, 0);
+            ws.set_fit_unfocused(fit);
+            ws.insert_column_at_row(Column::new(1, 1000), 0, 0);
+            ws.insert_column_at_row(Column::new(2, 500), 0, 1);
+            ws
+        };
+        let rect_of = |ws: &Workspace, id| {
+            ws.compute_placements(viewport)
+                .into_iter()
+                .find(|p| p.window_id == id)
+                .unwrap()
+                .rect
+        };
+
+        // Focus the narrow column: strip scrolled so it is fully visible.
+        let mut ws = build(true);
+        ws.focus_right();
+        ws.set_scroll_offset(510.0);
+        let a = rect_of(&ws, 1);
+        let b = rect_of(&ws, 2);
+        assert_eq!((a.x, a.width), (0, 490));
+        assert_eq!((b.x, b.width), (500, 500));
+
+        // Option off: the unfocused column overflows the viewport edge.
+        let mut off = build(false);
+        off.focus_right();
+        off.set_scroll_offset(510.0);
+        let a = rect_of(&off, 1);
+        assert_eq!((a.x, a.width), (-510, 1000));
+
+        // Focusing the full-width column restores its width.
+        ws.focus_left();
+        ws.set_scroll_offset(0.0);
+        let a = rect_of(&ws, 1);
+        assert_eq!((a.x, a.width), (0, 1000));
+    }
+
+    #[test]
     fn fit_centers_rows_independently_with_inactive_columns() {
         let mut ws = Workspace::with_gaps(10, 20);
         ws.set_row_layout(&[1.0, 1.0]);
