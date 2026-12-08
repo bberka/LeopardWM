@@ -1,3 +1,4 @@
+use crate::types::MIN_COLUMN_WIDTH;
 use crate::*;
 
 use crate::workspace::Workspace;
@@ -150,6 +151,25 @@ impl Workspace {
                 Visibility::Visible
             };
 
+            // Rendered geometry; the strip advance below keeps using the real width.
+            let mut draw_width = eff_width;
+            let mut draw_screen_x = natural_screen_x;
+            if self.fit_unfocused
+                && visibility == Visibility::Visible
+                && col_idx != row.focused_column
+            {
+                // Clip to the visible part of the viewport, keeping a usable minimum width.
+                let view_left = row_rect.x + outer_left;
+                let view_right = view_left.saturating_add(vis_w);
+                let clipped_left = natural_screen_x.max(view_left);
+                let clipped_right = natural_screen_x.saturating_add(eff_width).min(view_right);
+                let clipped_width = clipped_right - clipped_left;
+                if clipped_width >= MIN_COLUMN_WIDTH && clipped_width < eff_width {
+                    draw_screen_x = clipped_left;
+                    draw_width = clipped_width;
+                }
+            }
+
             let col_screen_x = match visibility {
                 Visibility::OffScreenRight => {
                     natural_screen_x.max(row_rect.x.saturating_add(row_rect.width))
@@ -157,7 +177,7 @@ impl Workspace {
                 Visibility::OffScreenLeft => {
                     natural_screen_x.min(row_rect.x.saturating_sub(eff_width))
                 }
-                Visibility::Visible => natural_screen_x,
+                Visibility::Visible => draw_screen_x,
             };
 
             let visible_windows: Vec<(usize, WindowId)> = match column.mode() {
@@ -259,7 +279,7 @@ impl Workspace {
 
                 placements.push(WindowPlacement {
                     window_id,
-                    rect: Rect::new(col_screen_x, current_y, eff_width, height),
+                    rect: Rect::new(col_screen_x, current_y, draw_width, height),
                     visibility,
                     column_index: col_idx,
                     row_index: row_idx,
