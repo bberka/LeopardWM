@@ -829,6 +829,17 @@ pub struct BehaviorConfig {
     #[serde(default = "default_false")]
     pub focus_follows_mouse_skip_shrunk: bool,
 
+    /// Automatically pause tiling and release windows if a Win32 layout
+    /// placement batch times out (e.g. an unresponsive game window). Set to
+    /// `false` to log the timeout and keep tiling active. Default true.
+    #[serde(default = "default_true")]
+    pub pause_on_layout_timeout: bool,
+
+    /// Ignore windows that open directly in borderless or exclusive fullscreen
+    /// (such as games) unless an explicit window rule matches them. Default false.
+    #[serde(default = "default_false")]
+    pub ignore_fullscreen_windows: bool,
+
     #[serde(default)]
     pub keep_awake: bool,
 
@@ -987,6 +998,8 @@ impl Default for BehaviorConfig {
             focus_follows_mouse: false,
             switch_to_rule_workspace: false,
             focus_follows_mouse_skip_shrunk: false,
+            pause_on_layout_timeout: true,
+            ignore_fullscreen_windows: false,
             keep_awake: false,
             focus_follows_mouse_delay_ms: default_focus_delay(),
             focus_lock_modifier: default_focus_lock_modifier(),

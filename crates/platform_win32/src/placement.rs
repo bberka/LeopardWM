@@ -765,7 +765,7 @@ pub fn apply_placements(
         cache.frame_prepared = false;
     }
     let mut retry_state = LandingRetryState::default();
-    let owner_deferrals = probe_placement_owners(placements, false, cache.is_none());
+    let owner_deferrals = probe_placement_owners(placements, cache.is_none(), cache.is_none());
     let no_inert = HashSet::new();
     apply_placements_inner(
         placements,

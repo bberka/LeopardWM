@@ -666,6 +666,27 @@ impl AppState {
         candidate_window_ids: &[u64],
     ) -> anyhow::Error {
         self.display_change_apply_retry = None;
+        if !self.config.behavior.pause_on_layout_timeout {
+            let candidates = self.collect_layout_apply_timeout_candidates(candidate_window_ids);
+            warn!(
+                "Layout application timed out after {} ms; keeping tiling active (pause_on_layout_timeout = false). Batch had {} candidate window(s).",
+                timeout.as_millis(),
+                candidates.len()
+            );
+            for candidate in &candidates {
+                warn!(
+                    "Timed-out placement batch candidate: hwnd={:#x} class={} title={} executable={}",
+                    candidate.hwnd,
+                    log_text::name(candidate.class_name.as_deref().unwrap_or("")),
+                    log_text::title(candidate.title.as_deref().unwrap_or("")),
+                    log_text::name(candidate.executable.as_deref().unwrap_or(""))
+                );
+            }
+            return anyhow!(
+                "Layout application timed out after {} ms (auto-pause disabled)",
+                timeout.as_millis()
+            );
+        }
         self.paused = true;
         self.demote_all_floating_topmost("apply timeout");
         self.release_ghost_sources_on_pause();

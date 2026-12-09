@@ -1301,6 +1301,29 @@ impl AppState {
                 return AdmitOutcome::DialogLike;
             }
 
+            // Leave windows that open directly in borderless/exclusive
+            // fullscreen (such as games) unmanaged unless a rule explicitly
+            // targets them. Maximized regular apps (is_zoomed == true) are
+            // excluded by `detect_application_fullscreen` and still tile.
+            if self.config.behavior.ignore_fullscreen_windows
+                && kind == AdmissionKind::Automatic
+                && !rule_matched
+                && detect_application_fullscreen(
+                    self.monitors.values(),
+                    Some(win_info.rect),
+                    None,
+                    is_maximized(hwnd),
+                )
+                .is_some()
+            {
+                info!(
+                    "Ignoring fullscreen window on admission: {} ({})",
+                    log_text::title(&win_info.title),
+                    log_text::name(&win_info.class_name)
+                );
+                return AdmitOutcome::DialogLike;
+            }
+
             let action = self.effective_admission_action(
                 &win_info,
                 action,
