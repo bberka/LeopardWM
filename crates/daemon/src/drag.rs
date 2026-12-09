@@ -500,19 +500,21 @@ impl AppState {
             return;
         };
 
-        // Use actual cursor position for more intuitive hit-testing —
-        // the window center lags behind the cursor for large windows.
-        let (cursor_x, cursor_y) =
-            leopardwm_platform_win32::get_cursor_pos().unwrap_or_else(|| {
-                (
-                    win_info.rect.x + win_info.rect.width / 2,
-                    win_info.rect.y + win_info.rect.height / 2,
-                )
-            });
+        // Use actual cursor position for both hit-testing and target monitor
+        // resolution — the window center lags behind the cursor for large
+        // windows and can fall outside a smaller neighboring monitor.
+        let cursor = leopardwm_platform_win32::get_cursor_pos();
+        let (cursor_x, cursor_y) = cursor.unwrap_or_else(|| {
+            (
+                win_info.rect.x + win_info.rect.width / 2,
+                win_info.rect.y + win_info.rect.height / 2,
+            )
+        });
 
-        // Determine which monitor the dragged window is on.
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
-        let target_monitor_id = find_monitor_for_rect(&monitors, &win_info.rect)
+        let target_monitor_id = cursor
+            .and_then(|(x, y)| monitors.iter().find(|m| m.contains_point(x, y)))
+            .or_else(|| find_monitor_for_rect(&monitors, &win_info.rect))
             .map(|m| m.id)
             .unwrap_or(self.focused_monitor);
         self.update_drag_hint_at(
@@ -868,8 +870,11 @@ impl AppState {
                     .and_then(|v| v.get_mut(ws_idx))
                 {
                     if is_new_column {
-                        let source_col_width =
-                            self.drag_state.as_ref().and_then(|d| d.source_column_width);
+                        let source_col_width = self
+                            .drag_state
+                            .as_ref()
+                            .filter(|d| d.source_monitor == target_monitor_id)
+                            .and_then(|d| d.source_column_width);
                         let row_col_count = ws
                             .rows()
                             .get(target_row)
@@ -1206,7 +1211,11 @@ impl AppState {
             .get_mut(&target_monitor_id)
             .and_then(|v| v.get_mut(tgt_idx))?;
         let target_is_tabbed_final = {
-            let source_col_width = self.drag_state.as_ref().and_then(|d| d.source_column_width);
+            let source_col_width = self
+                .drag_state
+                .as_ref()
+                .filter(|d| d.source_monitor == target_monitor_id)
+                .and_then(|d| d.source_column_width);
             let row_col_count = ws
                 .rows()
                 .get(target_row)
@@ -1564,7 +1573,9 @@ impl AppState {
             .get_mut(&target_monitor)
             .and_then(|v| v.get_mut(tgt_mut_idx))
         {
-            let source_col_width = drag.source_column_width;
+            let source_col_width = (target_monitor == source_monitor)
+                .then_some(drag.source_column_width)
+                .flatten();
             let peer_weights = source_peer_weights(workspace, &live_peers);
             let row_col_count = workspace
                 .rows()
@@ -1766,7 +1777,9 @@ impl AppState {
                 .get_mut(&target_monitor)
                 .and_then(|v| v.get_mut(tgt_idx))
             {
-                let source_col_width = drag.source_column_width;
+                let source_col_width = (target_monitor == source_monitor)
+                    .then_some(drag.source_column_width)
+                    .flatten();
                 let peer_weights = source_peer_weights(ws, &live_peers);
                 let row_col_count = ws.rows().get(ph_row).map(|r| r.column_count()).unwrap_or(0);
                 if !was_in_existing_column || row_col_count == 0 {
@@ -1910,7 +1923,11 @@ impl AppState {
                 let target_row = target_row.min(ws.row_count().saturating_sub(1));
                 let target_bounds =
                     column_bounds_from_placements_for_row(ws, target_viewport, target_row);
-                let insert_idx = compute_insertion_index(&target_bounds, win_center_x);
+                let insert_idx = drag
+                    .last_drop_target
+                    .filter(|dt| dt.monitor == target_monitor && dt.target_row == target_row)
+                    .map(|dt| dt.insert_index)
+                    .unwrap_or_else(|| compute_insertion_index(&target_bounds, win_center_x));
                 (target_row, insert_idx)
             }
             None => {
@@ -1952,7 +1969,7 @@ impl AppState {
         }
 
         // Remove column from source workspace.
-        let column = match self
+        let mut column = match self
             .workspaces
             .get_mut(&source_monitor)
             .and_then(|v| v.get_mut(src_idx))
@@ -1990,6 +2007,9 @@ impl AppState {
             .get_mut(&target_monitor)
             .and_then(|v| v.get_mut(tgt_idx))
         {
+            if source_monitor != target_monitor {
+                column.set_width(target_ws.default_column_width());
+            }
             target_ws.insert_column_at_row(column, target_row, insert_idx);
             for wid in &minimized_in_col {
                 target_ws.mark_minimized(*wid);

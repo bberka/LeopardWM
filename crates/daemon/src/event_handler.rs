@@ -3526,7 +3526,9 @@ impl AppState {
             return;
         };
         let monitors: Vec<_> = self.monitors.values().cloned().collect();
-        let target_monitor = find_monitor_for_rect(&monitors, &win_info.rect)
+        let target_monitor = leopardwm_platform_win32::get_cursor_pos()
+            .and_then(|(x, y)| monitors.iter().find(|m| m.contains_point(x, y)))
+            .or_else(|| find_monitor_for_rect(&monitors, &win_info.rect))
             .map(|m| m.id)
             .unwrap_or(drag.source_monitor);
 

@@ -4796,8 +4796,16 @@ fn maximized_column_drag_restores_width_at_destination() {
         let viewport = state.layout_viewport(target_monitor);
         let destination = &mut state.workspaces.get_mut(&target_monitor).unwrap()[target_idx];
         let (row, column, _) = destination.find_window_location_rc(0).unwrap();
+        let expected_width = if target_monitor == 1 {
+            550
+        } else {
+            destination.default_column_width()
+        };
         assert_eq!(row, target_row);
-        assert_eq!(destination.rows()[row].column(column).unwrap().width(), 550);
+        assert_eq!(
+            destination.rows()[row].column(column).unwrap().width(),
+            expected_width
+        );
         if (target_monitor, target_idx) == (1, 0) {
             let placement = destination
                 .compute_placements(viewport)
@@ -4808,7 +4816,10 @@ fn maximized_column_drag_restores_width_at_destination() {
         }
         assert!(destination.toggle_maximize_column(destination_width));
         assert!(!destination.toggle_maximize_column(destination_width));
-        assert_eq!(destination.rows()[row].column(column).unwrap().width(), 550);
+        assert_eq!(
+            destination.rows()[row].column(column).unwrap().width(),
+            expected_width
+        );
     }
 }
 
