@@ -3369,6 +3369,7 @@ impl AppState {
                 None,
             )
         };
+        self.last_drag_reorder_x = None;
         self.drag_state = Some(DragState {
             hwnd,
             is_tiled,
@@ -3448,6 +3449,7 @@ impl AppState {
         }
 
         leopardwm_platform_win32::disarm_drag_float();
+        self.last_drag_reorder_x = None;
         let drag = self.drag_state.take();
         self.pending_drag_hint = Some(DragHintAction::Hide);
 
@@ -4066,6 +4068,12 @@ impl AppState {
             return;
         }
         if self.update_active_drag(hwnd) {
+            return;
+        }
+        // Modifier-drag calls SetWindowPos from a worker thread; a location
+        // change can arrive before MoveSizeStart is processed by the daemon.
+        // Never snap back while the modifier drag is still active.
+        if leopardwm_platform_win32::is_modifier_drag_active(hwnd) {
             return;
         }
         if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {

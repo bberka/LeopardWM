@@ -2127,8 +2127,9 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             let mut state = ctx.state.lock().await;
             state.focus_follows_mouse_generation =
                 state.focus_follows_mouse_generation.wrapping_add(1);
+            let suppressed = state.drag_state.is_some() || state.resize_hwnd.is_some();
             (
-                state.config.behavior.focus_follows_mouse,
+                state.config.behavior.focus_follows_mouse && !suppressed,
                 state.config.behavior.focus_follows_mouse_delay_ms,
                 state.focus_follows_mouse_generation,
             )
@@ -2167,6 +2168,8 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
                 generation,
                 leopardwm_platform_win32::focus_lock_blocks_focus,
             );
+        } else if let Some(handle) = ctx.focus_follows_mouse_timer.take() {
+            handle.abort();
         }
     } else if let WindowEvent::MouseLeftManaged = win_event {
         {
@@ -2181,8 +2184,17 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             handle.abort();
         }
     } else {
+        if matches!(win_event, WindowEvent::MoveSizeStart(..)) {
+            if let Some(handle) = ctx.focus_follows_mouse_timer.take() {
+                handle.abort();
+            }
+        }
         {
             let mut state = ctx.state.lock().await;
+            if matches!(win_event, WindowEvent::MoveSizeStart(..)) {
+                state.focus_follows_mouse_generation =
+                    state.focus_follows_mouse_generation.wrapping_add(1);
+            }
             if let WindowEvent::Uncloaked(hwnd, _) = win_event {
                 if !state.has_pending_uncloak_retry(hwnd) {
                     return;
@@ -3910,7 +3922,9 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                     state.ghost_handles.clear();
                 }
 
-                state.finish_sticky_animation_landing(landing_suppress_focus_resync);
+                if state.drag_state.is_none() {
+                    state.finish_sticky_animation_landing(landing_suppress_focus_resync);
+                }
             });
         }
         debug!("All animations complete");
@@ -3922,7 +3936,10 @@ async fn handle_focus_follows_mouse(
     request: events::FocusFollowsMouseRequest,
 ) {
     let mut state = ctx.state.lock().await;
-    if request.generation != state.focus_follows_mouse_generation {
+    if request.generation != state.focus_follows_mouse_generation
+        || state.drag_state.is_some()
+        || state.resize_hwnd.is_some()
+    {
         return;
     }
     if state.config.behavior.focus_follows_mouse

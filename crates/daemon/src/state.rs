@@ -594,6 +594,10 @@ pub(crate) struct AppState {
     /// settle handler runs.
     pub(crate) display_change_needs_full: bool,
     pub(crate) drag_state: Option<DragState>,
+    /// Last `(drag_hwnd, cursor_x)` where a live column reorder fired, used as
+    /// directional hysteresis so uneven-width or `fit_unfocused` columns cannot
+    /// ping-pong back and forth at the same cursor coordinate.
+    pub(crate) last_drag_reorder_x: Option<(u64, i32)>,
     /// HWND being actively resized via border drag (not title bar move).
     /// Set on MoveSizeStart when cursor is on resize border, cleared on MoveSizeEnd.
     /// While set, layout snap-back is suppressed to prevent jitter.
@@ -1185,6 +1189,7 @@ impl AppState {
             display_change_apply_retry_used: false,
             display_change_needs_full: false,
             drag_state: None,
+            last_drag_reorder_x: None,
             resize_hwnd: None,
             last_resize_hint_update: None,
             resize_preview_target: None,

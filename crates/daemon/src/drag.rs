@@ -1048,24 +1048,44 @@ impl AppState {
         };
 
         if target_idx != current_col {
-            debug!(
-                "Live drag reorder: row {} column {} → {} on monitor {}",
-                source_row, current_col, target_idx, source_monitor
-            );
-            let snapshot = restoration_snapshot.unwrap_or_else(|| self.snapshot_layout());
-            if let Some(workspace) = self
-                .workspaces
-                .get_mut(&source_monitor)
-                .and_then(|v| v.get_mut(source_ws_idx))
-            {
-                workspace.reorder_column_in_row(source_row, current_col, target_idx);
-            }
-            if let Some(ref mut drag) = self.drag_state {
-                drag.current_column_index = target_idx;
-            }
-            self.start_layout_transition(snapshot);
-            if let Err(e) = self.apply_layout() {
-                warn!("Failed to apply layout during live drag reorder: {}", e);
+            const REORDER_HYSTERESIS_PX: i32 = 48;
+            let drag_hwnd = self.drag_state.as_ref().map(|d| d.hwnd).unwrap_or(0);
+            let blocked_by_hysteresis = self
+                .last_drag_reorder_x
+                .filter(|&(hwnd, _)| hwnd == drag_hwnd)
+                .is_some_and(|(_, last_x)| {
+                    if target_idx > current_col {
+                        cursor_x <= last_x + REORDER_HYSTERESIS_PX
+                    } else {
+                        cursor_x >= last_x - REORDER_HYSTERESIS_PX
+                    }
+                });
+            if !blocked_by_hysteresis {
+                debug!(
+                    "Live drag reorder: row {} column {} → {} on monitor {}",
+                    source_row, current_col, target_idx, source_monitor
+                );
+                let snapshot = restoration_snapshot.unwrap_or_else(|| self.snapshot_layout());
+                if let Some(workspace) = self
+                    .workspaces
+                    .get_mut(&source_monitor)
+                    .and_then(|v| v.get_mut(source_ws_idx))
+                {
+                    workspace.reorder_column_in_row(source_row, current_col, target_idx);
+                }
+                if let Some(ref mut drag) = self.drag_state {
+                    drag.current_column_index = target_idx;
+                }
+                self.last_drag_reorder_x = Some((drag_hwnd, cursor_x));
+                self.start_layout_transition(snapshot);
+                if let Err(e) = self.apply_layout() {
+                    warn!("Failed to apply layout during live drag reorder: {}", e);
+                }
+            } else if let Some(snapshot) = restoration_snapshot {
+                self.start_layout_transition(snapshot);
+                if let Err(e) = self.apply_layout() {
+                    warn!("Failed to restore layout before reorder drag: {}", e);
+                }
             }
         } else if let Some(snapshot) = restoration_snapshot {
             self.start_layout_transition(snapshot);
