@@ -69,7 +69,8 @@ use leopardwm_platform_win32::{
     enumerate_monitors, enumerate_windows, format_hotkey, install_event_hooks,
     install_keyboard_hook, install_mouse_hook, overlay::OverlayWindow,
     register_gestures_with_raw_input, register_system_events, restore_windows_moved_offscreen,
-    set_display_change_sender, set_dpi_awareness, set_power_state_sender, set_recording,
+    set_display_change_sender, set_dpi_awareness, set_high_process_priority,
+    set_power_state_sender, set_recording,
     set_session_end_handler, uncloak_all_visible_windows, wait_for_window_style_requests,
     GestureEvent, HotkeyBind, HotkeyId, KeyboardHookEvent, KeyboardHookHandle, Modifiers,
     MonitorId, MonitorInfo, MouseHookHandle, WindowEvent,
@@ -920,6 +921,12 @@ fn bootstrap_config() -> Result<(
         eprintln!("[leopardwm] DPI awareness set to Per-Monitor Aware V2");
     } else {
         eprintln!("[leopardwm] Warning: Failed to set DPI awareness (may already be set)");
+    }
+
+    if set_high_process_priority() {
+        eprintln!("[leopardwm] Process priority set to High");
+    } else {
+        eprintln!("[leopardwm] Warning: Failed to set process priority to High");
     }
 
     match config::ensure_config_on_disk() {

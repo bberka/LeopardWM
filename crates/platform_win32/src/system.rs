@@ -177,6 +177,19 @@ pub fn set_dpi_awareness() -> bool {
     }
 }
 
+/// Set the current process priority class to `HIGH_PRIORITY_CLASS`.
+///
+/// Overrides the below-normal priority inherited from Windows Task Scheduler
+/// so window management and hooks stay responsive under heavy CPU/GPU load.
+pub fn set_high_process_priority() -> bool {
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS,
+        };
+        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS).is_ok()
+    }
+}
+
 // Run the test binary with the daemon's process DPI awareness, set before any test thread or
 // window exists, so placements and DWM frame measurements agree on scaled displays.
 #[cfg(test)]
