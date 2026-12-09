@@ -1840,6 +1840,29 @@ impl AppState {
         focus_target_monitor: bool,
         focus_target: Option<u64>,
     ) -> IpcResponse {
+        self.switch_workspace_carrying(
+            monitor,
+            index,
+            relative_forward,
+            focus_target_monitor,
+            focus_target,
+            None,
+        )
+    }
+
+    /// Like `switch_workspace_on_monitor`, for a switch that follows a window
+    /// move. `carried` is the source workspace's placements captured before
+    /// the window left, so the outgoing slide starts from the pre-move layout
+    /// instead of a separate hide-and-relayout pass (which flashed the desktop).
+    fn switch_workspace_carrying(
+        &mut self,
+        monitor: MonitorId,
+        index: u8,
+        relative_forward: Option<bool>,
+        focus_target_monitor: bool,
+        focus_target: Option<u64>,
+        carried: Option<Vec<WindowPlacement>>,
+    ) -> IpcResponse {
         self.preserve_deferred_floating_moves();
         let idx = (index - 1) as usize;
         let target_was_focused = monitor == self.focused_monitor;
@@ -1929,7 +1952,10 @@ impl AppState {
             None => -slide_height,
         };
 
-        let mut old_placements = self.workspace_placements(monitor, current_idx);
+        let mut old_placements = match carried {
+            Some(placements) => placements,
+            None => self.workspace_placements(monitor, current_idx),
+        };
 
         // Overview snapshot mode: grab the outgoing windows NOW, while
         // they are still on screen, so their cards show a real frame
@@ -2168,7 +2194,20 @@ impl AppState {
     ) -> IpcResponse {
         let monitor = self.focused_monitor;
         let current_idx = self.active_workspace_idx(monitor);
-        let response = self.move_window_to_workspace(monitor, current_idx, hwnd, index, true);
+        let follows = self.config.behavior.follow_window_to_workspace
+            && (1..=9).contains(&index)
+            && usize::from(index - 1) != current_idx;
+        // When following, skip the intermediate "window gone from source"
+        // layout pass; the workspace slide below presents the move in one go.
+        let old_placements = follows.then(|| {
+            let mut placements = self.workspace_placements(monitor, current_idx);
+            // The moved window enters from the slide edge like the rest of
+            // the destination, so it is not part of the outgoing set.
+            placements.retain(|p| p.window_id != hwnd);
+            placements
+        });
+        let response =
+            self.move_window_to_workspace_impl(monitor, current_idx, hwnd, index, true, follows);
         if !self.config.behavior.follow_window_to_workspace || !(1..=9).contains(&index) {
             return response;
         }
@@ -2194,7 +2233,7 @@ impl AppState {
                 workspace.ensure_focused_visible(viewport_width);
             }
         }
-        self.switch_workspace_on_monitor(monitor, index, direction, false, Some(hwnd))
+        self.switch_workspace_carrying(monitor, index, direction, false, Some(hwnd), old_placements)
     }
 
     pub(crate) fn move_window_to_workspace(
@@ -2204,6 +2243,28 @@ impl AppState {
         focused_hwnd: u64,
         index: u8,
         sync_focus: bool,
+    ) -> IpcResponse {
+        self.move_window_to_workspace_impl(
+            monitor,
+            current_idx,
+            focused_hwnd,
+            index,
+            sync_focus,
+            false,
+        )
+    }
+
+    /// `defer_present` moves the window in the layout model only: no offscreen
+    /// park, relayout or focus sync. The caller must follow with a workspace
+    /// switch that presents the result.
+    fn move_window_to_workspace_impl(
+        &mut self,
+        monitor: MonitorId,
+        current_idx: usize,
+        focused_hwnd: u64,
+        index: u8,
+        sync_focus: bool,
+        defer_present: bool,
     ) -> IpcResponse {
         if !(1..=9).contains(&index) {
             return IpcResponse::error("Workspace index must be 1-9");
@@ -2388,6 +2449,14 @@ impl AppState {
             );
         } else if is_floating {
             self.move_origins.remove(&focused_hwnd);
+        }
+
+        if defer_present {
+            info!(
+                "Moved window {} to workspace {} (deferred)",
+                focused_hwnd, index
+            );
+            return IpcResponse::Ok;
         }
 
         if idx != self.active_workspace_idx(monitor) {
