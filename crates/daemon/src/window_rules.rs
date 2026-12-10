@@ -429,9 +429,10 @@ impl AppState {
         Ok(added)
     }
 
-    /// Leave dialog-like windows, or untitled frameless fixed-size windows not
-    /// covering a monitor when topology is known, unmanaged. A matching user
-    /// rule overrides this.
+    /// Leave dialog-like windows, untitled frameless fixed-size windows not
+    /// covering a monitor when topology is known, or windows with a hard
+    /// `WM_GETMINMAXINFO` max size smaller than the monitor work area unmanaged.
+    /// A matching user rule overrides this.
     pub(crate) fn unmanaged_helper_kind(
         &self,
         window: &WindowInfo,
@@ -452,6 +453,21 @@ impl AppState {
                 .any(|monitor| crate::event_handler::rect_covers_monitor(window.rect, monitor))
         {
             return Some("frameless fixed-size");
+        }
+        if self.config.behavior.ignore_max_size_windows {
+            if let Some(work_area) = self
+                .monitors
+                .values()
+                .find(|monitor| monitor.contains_rect_center(&window.rect))
+                .or_else(|| self.monitors.get(&self.focused_monitor))
+                .map(|monitor| monitor.work_area)
+            {
+                if leopardwm_platform_win32::get_window_max_track_size(window.hwnd).is_some_and(
+                    |caps| leopardwm_platform_win32::is_max_track_size_limited(caps, work_area),
+                ) {
+                    return Some("max-size-limited");
+                }
+            }
         }
         None
     }

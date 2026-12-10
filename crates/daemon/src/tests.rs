@@ -33506,3 +33506,82 @@ fn test_persisted_signature_detects_unfocused_row_changes() {
         "persisted_signature must hash all rows, not only focused_row"
     );
 }
+
+#[test]
+fn test_unmanaged_helper_skips_hard_max_size_windows() {
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, SetWindowLongPtrW, GWLP_WNDPROC,
+        MINMAXINFO, WM_GETMINMAXINFO, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    };
+
+    unsafe extern "system" fn capped_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == WM_GETMINMAXINFO {
+            let mmi = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+            mmi.ptMaxTrackSize.x = 640;
+            mmi.ptMaxTrackSize.y = 480;
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    let mut state = AppState::new_with_config(test_config(), test_monitors());
+
+    unsafe {
+        let capped = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("Capped Launcher"),
+            WS_OVERLAPPEDWINDOW,
+            -10000,
+            -10000,
+            640,
+            480,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        SetWindowLongPtrW(capped, GWLP_WNDPROC, capped_proc as *const () as isize);
+
+        let uncapped = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("Normal App"),
+            WS_OVERLAPPEDWINDOW,
+            -10000,
+            -10000,
+            640,
+            480,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut capped_info = make_test_window_info(capped.0 as u64);
+        capped_info.rect = Rect::new(100, 100, 640, 480);
+        let mut uncapped_info = make_test_window_info(uncapped.0 as u64);
+        uncapped_info.rect = Rect::new(100, 100, 640, 480);
+
+        // Default: hard max-size window is left unmanaged; normal window is managed.
+        assert_eq!(
+            state.unmanaged_helper_kind(&capped_info, false),
+            Some("max-size-limited")
+        );
+        assert_eq!(state.unmanaged_helper_kind(&uncapped_info, false), None);
+
+        // Explicit window rule overrides the exclusion.
+        assert_eq!(state.unmanaged_helper_kind(&capped_info, true), None);
+
+        // Disabling ignore_max_size_windows allows managing it.
+        state.config.behavior.ignore_max_size_windows = false;
+        assert_eq!(state.unmanaged_helper_kind(&capped_info, false), None);
+
+        let _ = DestroyWindow(capped);
+        let _ = DestroyWindow(uncapped);
+    }
+}

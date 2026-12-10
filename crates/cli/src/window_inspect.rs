@@ -1,8 +1,8 @@
 use anyhow::Result;
 use leopardwm_platform_win32::inspect::{inspect_windows, SkipReason, WindowInspection};
 use leopardwm_platform_win32::{
-    get_process_executable, is_dialog_like_window, is_fixed_caption_window, window_manage_block,
-    ManageBlock,
+    get_process_executable, get_window_max_track_size, is_dialog_like_window,
+    is_fixed_caption_window, window_manage_block, ManageBlock,
 };
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -222,6 +222,14 @@ fn print_window(w: &WindowInspection, include_titles: bool, is_update: bool) {
             "no"
         }
     );
+    match get_window_max_track_size(w.hwnd) {
+        Some((cx, cy)) => println!(
+            "  max-track-size cap: width={}, height={}",
+            cx.map_or_else(|| "none".to_string(), |v| v.to_string()),
+            cy.map_or_else(|| "none".to_string(), |v| v.to_string()),
+        ),
+        None => println!("  max-track-size cap: none"),
+    }
     println!("  elevation {}", format_elevation(w.hwnd));
 }
 

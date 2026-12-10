@@ -240,6 +240,96 @@ fn is_frameless_fixed_size_style(style: u32) -> bool {
     is_frameless_popup_style(style) && style & WS_THICKFRAME.0 == 0
 }
 
+fn classify_max_track_size(
+    max_x: i32,
+    max_y: i32,
+    sys_max_x: i32,
+    sys_max_y: i32,
+) -> Option<(Option<i32>, Option<i32>)> {
+    let cap_x = (max_x > 0 && sys_max_x > 0 && max_x < sys_max_x).then_some(max_x);
+    let cap_y = (max_y > 0 && sys_max_y > 0 && max_y < sys_max_y).then_some(max_y);
+    if cap_x.is_none() && cap_y.is_none() {
+        None
+    } else {
+        Some((cap_x, cap_y))
+    }
+}
+
+/// Query a window's hard maximum tracking size via `WM_GETMINMAXINFO`.
+///
+/// Returns `Some((cap_x, cap_y))` when the window explicitly caps its width
+/// and/or height strictly below Windows' default tracking limit
+/// (`SM_CXMAXTRACK` / `SM_CYMAXTRACK`). Unconstrained axes are `None`.
+/// Returns `None` if the window is invalid, unresponsive, or sets no hard cap.
+pub fn get_window_max_track_size(hwnd: WindowId) -> Option<(Option<i32>, Option<i32>)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SendMessageTimeoutW, MINMAXINFO, SEND_MESSAGE_TIMEOUT_FLAGS,
+        SMTO_ABORTIFHUNG, SM_CXMAXTRACK, SM_CXMINTRACK, SM_CYMAXTRACK, SM_CYMINTRACK,
+        WM_GETMINMAXINFO,
+    };
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let target = HWND(hwnd as *mut c_void);
+        if !IsWindow(Some(target)).as_bool() {
+            return None;
+        }
+        let sys_max_x = GetSystemMetrics(SM_CXMAXTRACK);
+        let sys_max_y = GetSystemMetrics(SM_CYMAXTRACK);
+        let sys_min_x = GetSystemMetrics(SM_CXMINTRACK);
+        let sys_min_y = GetSystemMetrics(SM_CYMINTRACK);
+        let mut mmi = MINMAXINFO {
+            ptReserved: POINT { x: 0, y: 0 },
+            ptMaxSize: POINT {
+                x: sys_max_x,
+                y: sys_max_y,
+            },
+            ptMaxPosition: POINT { x: 0, y: 0 },
+            ptMinTrackSize: POINT {
+                x: sys_min_x,
+                y: sys_min_y,
+            },
+            ptMaxTrackSize: POINT {
+                x: sys_max_x,
+                y: sys_max_y,
+            },
+        };
+        let mut out: usize = 0;
+        let smto: SEND_MESSAGE_TIMEOUT_FLAGS = SMTO_ABORTIFHUNG;
+        crate::window_ops::record_send_message_timeout(
+            "window_query::get_window_max_track_size",
+            target,
+        );
+        let result = SendMessageTimeoutW(
+            target,
+            WM_GETMINMAXINFO,
+            WPARAM(0),
+            LPARAM(&mut mmi as *mut MINMAXINFO as isize),
+            smto,
+            50,
+            Some(&mut out as *mut usize),
+        );
+        if result.0 == 0 {
+            return None;
+        }
+        classify_max_track_size(
+            mmi.ptMaxTrackSize.x,
+            mmi.ptMaxTrackSize.y,
+            sys_max_x,
+            sys_max_y,
+        )
+    }
+}
+
+/// Whether a window's reported `WM_GETMINMAXINFO` max tracking size is strictly
+/// smaller than the target monitor's work area on either axis, meaning it cannot
+/// freely expand to fill a tiled viewport.
+pub fn is_max_track_size_limited(caps: (Option<i32>, Option<i32>), work_area: Rect) -> bool {
+    caps.0.is_some_and(|w| w < work_area.width) || caps.1.is_some_and(|h| h < work_area.height)
+}
+
 /// Check if a window handle is still valid.
 ///
 /// This helps prevent race conditions where a window is destroyed
@@ -901,6 +991,128 @@ mod tests {
             ] {
                 let _ = DestroyWindow(h);
             }
+        }
+    }
+
+    #[test]
+    fn classify_max_track_size_detects_hard_caps_only() {
+        // Default system max or i32::MAX means uncapped.
+        assert_eq!(classify_max_track_size(6916, 1467, 6916, 1467), None);
+        assert_eq!(
+            classify_max_track_size(i32::MAX, i32::MAX, 6916, 1467),
+            None
+        );
+        // Zero / negative values are invalid/unset and ignored.
+        assert_eq!(classify_max_track_size(0, 0, 6916, 1467), None);
+        assert_eq!(classify_max_track_size(-1, 1467, 6916, 1467), None);
+        // Hard cap on both axes (e.g., Discord Updater 300x350).
+        assert_eq!(
+            classify_max_track_size(300, 350, 6916, 1467),
+            Some((Some(300), Some(350)))
+        );
+        // Hard cap on one axis only.
+        assert_eq!(
+            classify_max_track_size(800, 1467, 6916, 1467),
+            Some((Some(800), None))
+        );
+        assert_eq!(
+            classify_max_track_size(i32::MAX, 600, 6916, 1467),
+            Some((None, Some(600)))
+        );
+    }
+
+    #[test]
+    fn is_max_track_size_limited_compares_against_work_area() {
+        let work_area = Rect::new(0, 0, 1920, 1080);
+        // Cap equal to or larger than monitor work area is not limited.
+        assert!(!is_max_track_size_limited(
+            (Some(1920), Some(1080)),
+            work_area
+        ));
+        assert!(!is_max_track_size_limited(
+            (Some(2560), Some(1440)),
+            work_area
+        ));
+        // Cap smaller on either axis is limited.
+        assert!(is_max_track_size_limited((Some(1280), None), work_area));
+        assert!(is_max_track_size_limited((None, Some(720)), work_area));
+        assert!(is_max_track_size_limited((Some(300), Some(350)), work_area));
+        assert!(!is_max_track_size_limited((None, None), work_area));
+    }
+
+    #[test]
+    fn get_window_max_track_size_reads_live_wm_getminmaxinfo() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, SetWindowLongPtrW, GWLP_WNDPROC,
+            MINMAXINFO, WM_GETMINMAXINFO, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+        };
+
+        assert_eq!(get_window_max_track_size(0), None);
+
+        unsafe extern "system" fn capped_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_GETMINMAXINFO {
+                let mmi = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
+                mmi.ptMaxTrackSize.x = 640;
+                mmi.ptMaxTrackSize.y = 480;
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+
+        unsafe {
+            let uncapped = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                -10000,
+                -10000,
+                200,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(get_window_max_track_size(uncapped.0 as WindowId), None);
+
+            let capped = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                -10000,
+                -10000,
+                200,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            crate::window_ops::record_set_window_long_ptr(
+                "test::max_track_size_fixture",
+                capped,
+                GWLP_WNDPROC,
+            );
+            SetWindowLongPtrW(capped, GWLP_WNDPROC, capped_proc as *const () as isize);
+
+            assert_eq!(
+                get_window_max_track_size(capped.0 as WindowId),
+                Some((Some(640), Some(480)))
+            );
+
+            let _ = DestroyWindow(capped);
+            let _ = DestroyWindow(uncapped);
         }
     }
 }

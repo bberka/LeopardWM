@@ -840,6 +840,12 @@ pub struct BehaviorConfig {
     #[serde(default = "default_false")]
     pub ignore_fullscreen_windows: bool,
 
+    /// Leave windows that report a hard maximum tracking size (`WM_GETMINMAXINFO`
+    /// `ptMaxTrackSize`) smaller than the monitor work area unmanaged unless an
+    /// explicit window rule matches them. Default true.
+    #[serde(default = "default_true")]
+    pub ignore_max_size_windows: bool,
+
     #[serde(default)]
     pub keep_awake: bool,
 
@@ -1007,6 +1013,7 @@ impl Default for BehaviorConfig {
             focus_follows_mouse_skip_shrunk: false,
             pause_on_layout_timeout: true,
             ignore_fullscreen_windows: false,
+            ignore_max_size_windows: true,
             keep_awake: false,
             focus_follows_mouse_delay_ms: default_focus_delay(),
             focus_lock_modifier: default_focus_lock_modifier(),
@@ -1802,7 +1809,9 @@ impl Config {
             if enabled && !self.behavior.track_focus_changes {
                 warnings.push(ConfigWarning {
                     field: format!("behavior.{key}"),
-                    message: format!("{key} has no effect without focus tracking; enable track_focus_changes"),
+                    message: format!(
+                        "{key} has no effect without focus tracking; enable track_focus_changes"
+                    ),
                 });
             }
         }
