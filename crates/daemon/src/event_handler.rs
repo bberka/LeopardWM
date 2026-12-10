@@ -499,6 +499,7 @@ impl AppState {
             WindowEvent::DisplayChange
             | WindowEvent::WorkAreaChanged
             | WindowEvent::MouseEnterWindow(..)
+            | WindowEvent::MouseEnterEmptyMonitor(..)
             | WindowEvent::MouseLeftManaged => None,
         };
 
@@ -579,7 +580,9 @@ impl AppState {
             // Work-area changes normally reconcile through the debounced
             // DisplayChangeSettled path; handle direct dispatch defensively.
             WindowEvent::WorkAreaChanged => self.on_display_change(),
-            WindowEvent::MouseEnterWindow(..) | WindowEvent::MouseLeftManaged => {
+            WindowEvent::MouseEnterWindow(..)
+            | WindowEvent::MouseEnterEmptyMonitor(..)
+            | WindowEvent::MouseLeftManaged => {
                 // Both are handled by the main event loop's focus-follows-mouse
                 // debouncing (schedule on enter, cancel on leave).
             }
@@ -4765,6 +4768,40 @@ impl AppState {
             }
         }
         false
+    }
+
+    /// Focus a monitor on desktop hover so monitor-scoped commands
+    /// (such as workspace switching and overview) target the monitor under
+    /// the cursor when its active workspace is empty, or when returning to
+    /// a desktop gap on a monitor whose managed window still holds OS
+    /// keyboard focus.
+    pub(crate) fn apply_focus_follows_mouse_monitor(
+        &mut self,
+        monitor_id: leopardwm_platform_win32::MonitorId,
+        foreground_hwnd: Option<u64>,
+    ) -> bool {
+        if self.focused_monitor == monitor_id || !self.monitors.contains_key(&monitor_id) {
+            return false;
+        }
+        let active_ws_empty = self
+            .workspaces
+            .get(&monitor_id)
+            .and_then(|v| v.get(self.active_workspace_idx(monitor_id)))
+            .is_none_or(workspace_is_genuinely_empty);
+        let foreground_is_managed_here = foreground_hwnd.is_some_and(|fg| {
+            self.find_window_workspace(fg)
+                .is_some_and(|(mon, _)| mon == monitor_id)
+        });
+        if !active_ws_empty && !foreground_is_managed_here {
+            return false;
+        }
+        self.focused_monitor = monitor_id;
+        self.sync_foreground_window();
+        debug!(
+            "Focus-follows-mouse: focused monitor {} (empty={}, fg_here={})",
+            monitor_id, active_ws_empty, foreground_is_managed_here
+        );
+        true
     }
 }
 
