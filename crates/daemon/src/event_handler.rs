@@ -1303,11 +1303,18 @@ impl AppState {
 
             // Leave windows that open directly in borderless/exclusive
             // fullscreen (such as games) unmanaged unless a rule explicitly
-            // targets them. Maximized regular apps (is_zoomed == true) are
-            // excluded by `detect_application_fullscreen` and still tile.
+            // targets them. Require a frameless style (no WS_CAPTION /
+            // WS_MINIMIZEBOX) so normal framed apps like Chromium browsers on
+            // monitors without a taskbar work area are never falsely ignored.
+            #[cfg(not(test))]
+            let borderless_for_fullscreen_ignore =
+                leopardwm_platform_win32::is_frameless_popup(hwnd);
+            #[cfg(test)]
+            let borderless_for_fullscreen_ignore = true;
             if self.config.behavior.ignore_fullscreen_windows
                 && kind == AdmissionKind::Automatic
                 && !rule_matched
+                && borderless_for_fullscreen_ignore
                 && detect_application_fullscreen(
                     self.monitors.values(),
                     Some(win_info.rect),

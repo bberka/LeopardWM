@@ -4649,7 +4649,7 @@ fn test_body_preview_shift_restores_multi_window_source_before_cross_monitor_dro
     let cross_monitor_target = *state.snapshot_layout().get(&300).unwrap();
     state.update_drag_hint_at(
         100,
-        cross_monitor_target.x + 10,
+        cross_monitor_target.x + cross_monitor_target.width - 10,
         cross_monitor_target.y + 300,
         2,
         true,
@@ -5067,7 +5067,7 @@ fn test_body_to_no_target_then_cross_monitor_shift_restores_multi_window_source(
     let cross_monitor_target = *state.snapshot_layout().get(&300).unwrap();
     state.update_drag_hint_at(
         100,
-        cross_monitor_target.x + 10,
+        cross_monitor_target.x + cross_monitor_target.width - 10,
         cross_monitor_target.y + 300,
         2,
         true,
