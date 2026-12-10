@@ -192,6 +192,11 @@ pub(crate) fn is_any_modifier_drag_active() -> bool {
     MODIFIER_DRAG_HWND.load(Ordering::Acquire) != 0
 }
 
+/// True while a modifier-initiated drag is in progress for `hwnd`.
+pub fn is_modifier_drag_active(hwnd: u64) -> bool {
+    hwnd != 0 && MODIFIER_DRAG_HWND.load(Ordering::Acquire) == hwnd
+}
+
 /// Set the modifier combination (for example "Win" or "Alt+Shift") that drags
 /// the window under the cursor when held with the primary mouse button.
 /// "none", empty, and unrecognised values disable it.
