@@ -556,6 +556,8 @@ pub(crate) struct AppState {
     pub(crate) injected_topmost_hidden_windows: HashSet<u64>,
     #[cfg(test)]
     pub(crate) injected_topmost_probes: HashMap<u64, crate::floating_topmost::ForegroundProbe>,
+    #[cfg(test)]
+    pub(crate) injected_topmost_unmanaged: Vec<(MonitorId, u64)>,
     /// Overview overlay. NOT constructed in `new` — lazily created on the
     /// first `show_overview` so tests (and headless runs) never spawn the
     /// interactive top-level window.
@@ -1174,6 +1176,8 @@ impl AppState {
             injected_topmost_hidden_windows: HashSet::new(),
             #[cfg(test)]
             injected_topmost_probes: HashMap::new(),
+            #[cfg(test)]
+            injected_topmost_unmanaged: Vec::new(),
             overview_overlay: None,
             overview_event_tx: None,
             overview_icon_cache: HashMap::new(),

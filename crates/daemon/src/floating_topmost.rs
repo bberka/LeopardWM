@@ -8,7 +8,7 @@ use crate::event_handler::detect_application_fullscreen;
 use crate::events::DaemonEvent;
 use crate::state::AppState;
 use leopardwm_core_layout::{Rect, Workspace};
-use leopardwm_platform_win32::floating_topmost::{FloatTarget, Report};
+use leopardwm_platform_win32::floating_topmost::{FloatTarget, Report, UNMANAGED_LIFETIME};
 use leopardwm_platform_win32::MonitorId;
 use std::collections::{HashMap, HashSet};
 
@@ -60,6 +60,9 @@ pub(crate) struct TopmostObservation {
     /// switch), hidden or minimized. Covers recorded sessions, the fullscreen
     /// foreground window and the unrecorded ones.
     hidden_sessions: HashSet<u64>,
+    /// Visible, activatable, non-shell, non-fullscreen unmanaged windows
+    /// (such as dialogs and popups) paired with the monitor containing their center.
+    unmanaged_candidates: Vec<(MonitorId, u64)>,
 }
 
 /// OS facts about the foreground window; reading them is the observation's only Win32 work.
@@ -107,7 +110,8 @@ fn recheck_needed(candidates: bool, remembered_fullscreen: bool, report: &Report
 
 impl AppState {
     fn floating_topmost_enabled(&self) -> bool {
-        self.config.behavior.floating_above_tiled && self.config.behavior.track_focus_changes
+        (self.config.behavior.floating_above_tiled || self.config.behavior.unmanaged_above_tiled)
+            && self.config.behavior.track_focus_changes
     }
 
     /// Suppression is a level read from the overlay's own state, so no event
@@ -147,7 +151,13 @@ impl AppState {
     }
 
     fn has_floating_topmost_candidate(&self) -> bool {
-        self.floating_topmost_enabled()
+        if !self.floating_topmost_enabled() {
+            return false;
+        }
+        if self.config.behavior.unmanaged_above_tiled {
+            return true;
+        }
+        self.config.behavior.floating_above_tiled
             && self.workspaces.iter().any(|(monitor, workspaces)| {
                 self.monitors.contains_key(monitor)
                     && workspaces
@@ -208,7 +218,8 @@ impl AppState {
         suppressed
     }
 
-    /// The floats that belong in the topmost layer, by id. Pure: no Win32 calls.
+    /// The floats (and, when enabled, unmanaged dialogs/popups) that belong in
+    /// the topmost layer, by id. Pure: no Win32 calls.
     pub(crate) fn desired_floating_topmost(
         &self,
         observed: &TopmostObservation,
@@ -217,19 +228,77 @@ impl AppState {
             return Vec::new();
         }
         let suppressed = self.topmost_suppressed_monitors(observed);
-        let mut desired: Vec<_> = self
-            .active_floats()
-            .into_iter()
-            .filter(|(monitor, id)| {
-                !suppressed.contains(monitor) && !self.is_physically_parked(*id)
-            })
-            .filter_map(|(_, id)| {
-                let lifetime = *self.managed_lifetime_tokens.get(&id)?;
-                Some(FloatTarget { id, lifetime })
-            })
-            .collect();
+        let mut desired: Vec<FloatTarget> = Vec::new();
+        if self.config.behavior.floating_above_tiled {
+            desired.extend(
+                self.active_floats()
+                    .into_iter()
+                    .filter(|(monitor, id)| {
+                        !suppressed.contains(monitor) && !self.is_physically_parked(*id)
+                    })
+                    .filter_map(|(_, id)| {
+                        let lifetime = *self.managed_lifetime_tokens.get(&id)?;
+                        Some(FloatTarget { id, lifetime })
+                    }),
+            );
+        }
+        if self.config.behavior.unmanaged_above_tiled {
+            desired.extend(
+                observed
+                    .unmanaged_candidates
+                    .iter()
+                    .copied()
+                    .filter(|(monitor, id)| {
+                        !suppressed.contains(monitor)
+                            && !self.managed_lifetime_tokens.contains_key(id)
+                            && self.find_window_workspace(*id).is_none()
+                    })
+                    .map(|(_, id)| FloatTarget {
+                        id,
+                        lifetime: UNMANAGED_LIFETIME,
+                    }),
+            );
+        }
         desired.sort_unstable_by_key(|target| target.id);
+        desired.dedup_by_key(|target| target.id);
         desired
+    }
+
+    #[cfg(not(test))]
+    fn read_unmanaged_topmost_candidates(&self) -> Vec<(MonitorId, u64)> {
+        let mut candidates = Vec::new();
+        for (hwnd, rect) in leopardwm_platform_win32::enumerate_unmanaged_topmost_windows() {
+            if self.managed_lifetime_tokens.contains_key(&hwnd)
+                || self.find_window_workspace(hwnd).is_some()
+            {
+                continue;
+            }
+            let (chrome_rect, dwm_rect) = self.application_fullscreen_geometry(hwnd);
+            let zoomed = leopardwm_platform_win32::is_window_maximized(hwnd);
+            if detect_application_fullscreen(
+                self.monitors.values(),
+                chrome_rect.or(Some(rect)),
+                dwm_rect,
+                zoomed,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            let monitor = self
+                .monitors
+                .values()
+                .find(|m| m.contains_rect_center(&rect))
+                .map(|m| m.id)
+                .unwrap_or(self.focused_monitor);
+            candidates.push((monitor, hwnd));
+        }
+        candidates
+    }
+
+    #[cfg(test)]
+    fn read_unmanaged_topmost_candidates(&self) -> Vec<(MonitorId, u64)> {
+        self.injected_topmost_unmanaged.clone()
     }
 
     /// Classify the foreground window: does it fullscreen a monitor?
@@ -434,10 +503,16 @@ impl AppState {
             )
             .filter(|&hwnd| self.session_window_hidden_cached(hwnd, &mut hidden_cache))
             .collect();
+        let unmanaged_candidates = if self.config.behavior.unmanaged_above_tiled {
+            self.read_unmanaged_topmost_candidates()
+        } else {
+            Vec::new()
+        };
         TopmostObservation {
             foreground,
             unrecorded_fullscreen: self.topmost_unrecorded_fullscreen.clone(),
             hidden_sessions,
+            unmanaged_candidates,
         }
     }
 
@@ -1148,5 +1223,45 @@ mod tests {
         assert!(state.topmost_recheck);
         state.reconcile_floating_topmost(true);
         assert_eq!(state.topmost_memo.as_ref().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn unmanaged_above_tiled_promotes_unmanaged_dialogs_and_respects_fullscreen_suppression() {
+        let mut state = float_state();
+        state.config.behavior.floating_above_tiled = false;
+        state.config.behavior.unmanaged_above_tiled = true;
+        // 8001 on monitor 1, 8002 on monitor 2; 200 is a managed float and must not be duplicated via unmanaged.
+        state.injected_topmost_unmanaged = vec![(1, 8001), (2, 8002), (1, 200)];
+
+        state.reconcile_floating_topmost(false);
+        assert_eq!(
+            state.topmost_memo,
+            Some(vec![
+                FloatTarget {
+                    id: 8001,
+                    lifetime: UNMANAGED_LIFETIME,
+                },
+                FloatTarget {
+                    id: 8002,
+                    lifetime: UNMANAGED_LIFETIME,
+                },
+            ])
+        );
+
+        // Fullscreen on monitor 1 suppresses 8001, keeps 8002 on monitor 2.
+        state.injected_topmost_foreground = Some(probe(900, Some(MONITOR_1)));
+        state.reconcile_floating_topmost(false);
+        assert_eq!(
+            state.topmost_memo,
+            Some(vec![FloatTarget {
+                id: 8002,
+                lifetime: UNMANAGED_LIFETIME,
+            }])
+        );
+
+        // Disabling the option clears the topmost set.
+        state.config.behavior.unmanaged_above_tiled = false;
+        state.reconcile_floating_topmost(false);
+        assert_eq!(state.topmost_memo, Some(Vec::new()));
     }
 }

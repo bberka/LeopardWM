@@ -228,6 +228,118 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>, Win32Error> {
     Ok(windows)
 }
 
+/// System, shell, menu, tooltip, and LeopardWM internal classes that must never
+/// be promoted into the always-on-top layer as unmanaged windows.
+/// Unlike `should_skip_window_by_class`, this intentionally keeps real dialog
+/// classes (`#32770`, `C2RCustomWindowDialog`, `OperationStatusWindow`) eligible.
+fn should_skip_unmanaged_topmost_class(class_name: &str) -> bool {
+    const SKIP_CLASSES: &[&str] = &[
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "IME",
+        "MSCTFIME UI",
+        "XamlExplorerHostIslandWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "RAIL_WINDOW",
+        "Ghost",
+        "Chrome_RenderWidgetHostHWND",
+        "LeopardWMSettings",
+        "LeopardWMFocusPlaceholder",
+        "LeopardWMBorderFrame",
+        "LeopardWMThumbnailHost",
+        "LeopardWMOverview",
+        "LeopardWMOverviewMask",
+        "#32768", // Popup menu
+        "#32769", // Desktop
+        "#32771", // Task switch (Alt-Tab)
+        "#32772", // Icon titles
+        "tooltips_class32",
+        "SysShadow",
+        "NotifyIconOverflowWindow",
+        "TaskListThumbnailWnd",
+        "MultitaskingViewFrame",
+        "ForegroundStaging",
+        "ApplicationManager_DesktopShellWindow",
+    ];
+    SKIP_CLASSES.contains(&class_name)
+}
+
+/// Enumerate visible, activatable, non-shell top-level windows that do not carry
+/// a LeopardWM managed-lifetime token (dialogs, popups, ignored windows).
+/// Fullscreen filtering is left to the caller using monitor geometry.
+pub fn enumerate_unmanaged_topmost_windows() -> Vec<(WindowId, Rect)> {
+    let mut windows: Vec<(WindowId, Rect)> = Vec::new();
+
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return TRUE;
+        }
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & WS_EX_NOACTIVATE.0 != 0 || is_excluded_tool_window(style, ex_style) {
+            return TRUE;
+        }
+        let mut process_id: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+        if process_id == std::process::id() {
+            return TRUE;
+        }
+        let hwnd_id = hwnd.0 as usize as u64;
+        if is_shell_desktop_window(hwnd_id) {
+            return TRUE;
+        }
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        if class_len > 0 {
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            if should_skip_unmanaged_topmost_class(&class_name) {
+                return TRUE;
+            }
+        }
+        let mut win_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rect).is_err() {
+            return TRUE;
+        }
+        let width = win_rect.right - win_rect.left;
+        let height = win_rect.bottom - win_rect.top;
+        if width < 50 || height < 30 {
+            return TRUE;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return TRUE;
+        }
+        if crate::read_managed_lifetime_token(hwnd_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return TRUE;
+        }
+        let list = &mut *(lparam.0 as *mut Vec<(WindowId, Rect)>);
+        list.push((hwnd_id, Rect::new(win_rect.left, win_rect.top, width, height)));
+        TRUE
+    }
+
+    unsafe {
+        let ptr = &mut windows as *mut Vec<(WindowId, Rect)>;
+        let _ = EnumWindows(Some(callback), LPARAM(ptr as isize));
+    }
+
+    windows
+}
+
 /// Get the primary monitor's information, including its work area excluding the taskbar.
 pub fn get_primary_monitor() -> Result<MonitorInfo, Win32Error> {
     let monitors = enumerate_monitors()?;

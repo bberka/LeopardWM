@@ -877,6 +877,13 @@ pub struct BehaviorConfig {
     #[serde(default)]
     pub floating_above_tiled: bool,
 
+    /// Keep visible unmanaged windows (such as dialogs and popups) in the
+    /// always-on-top layer so focusing a tiled window never buries them.
+    /// Excludes shell/system surfaces and fullscreen windows. Leaves the
+    /// layer during fullscreen, overview, and pause. Default false.
+    #[serde(default)]
+    pub unmanaged_above_tiled: bool,
+
     /// Where newly opened windows go: their own new column (default) or
     /// stacked into the focused column.
     #[serde(default)]
@@ -1008,6 +1015,7 @@ impl Default for BehaviorConfig {
             tab_close_action: TabCloseAction::default(),
             swap_chain_ghost_animation: true,
             floating_above_tiled: false,
+            unmanaged_above_tiled: false,
             new_window_placement: NewWindowPlacement::default(),
             plain_drag_action: DragAction::default(),
             drag_modifier: default_drag_modifier(),
@@ -1787,12 +1795,16 @@ impl Config {
             self.behavior.move_step = self.behavior.move_step.clamp(1, 1000);
         }
 
-        if self.behavior.floating_above_tiled && !self.behavior.track_focus_changes {
-            warnings.push(ConfigWarning {
-                field: "behavior.floating_above_tiled".to_string(),
-                message: "floating_above_tiled has no effect without focus tracking; enable track_focus_changes"
-                    .to_string(),
-            });
+        for (enabled, key) in [
+            (self.behavior.floating_above_tiled, "floating_above_tiled"),
+            (self.behavior.unmanaged_above_tiled, "unmanaged_above_tiled"),
+        ] {
+            if enabled && !self.behavior.track_focus_changes {
+                warnings.push(ConfigWarning {
+                    field: format!("behavior.{key}"),
+                    message: format!("{key} has no effect without focus tracking; enable track_focus_changes"),
+                });
+            }
         }
 
         // animation durations clamped to a sane ceiling so a typo can't

@@ -22,6 +22,9 @@ const ISSUE_WAIT: Duration = Duration::from_millis(50);
 static RECOVERING: AtomicBool = AtomicBool::new(false);
 static GATE: Mutex<Registry> = Mutex::new(Registry { owned: Vec::new() });
 
+/// Sentinel `FloatTarget::lifetime` for unmanaged windows (no managed lifetime token).
+pub const UNMANAGED_LIFETIME: u64 = 0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FloatTarget {
     pub id: WindowId,
@@ -212,7 +215,15 @@ fn order_clears(ids: impl IntoIterator<Item = WindowId>, z: &[WindowId]) -> Vec<
 
 fn promotion_valid(target: FloatTarget, expected_mark: bool) -> Option<HWND> {
     let window = hwnd(target.id)?;
-    (crate::read_managed_lifetime_token(target.id).ok().flatten() == Some(target.lifetime)
+    let lifetime_ok = if target.lifetime == UNMANAGED_LIFETIME {
+        crate::read_managed_lifetime_token(target.id)
+            .ok()
+            .flatten()
+            .is_none()
+    } else {
+        crate::read_managed_lifetime_token(target.id).ok().flatten() == Some(target.lifetime)
+    };
+    (lifetime_ok
         && visible(window)
         && marked(window) == expected_mark
         && !has_topmost_owner(window)
