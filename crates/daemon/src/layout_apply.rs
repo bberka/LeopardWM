@@ -675,7 +675,7 @@ impl AppState {
             );
             for candidate in &candidates {
                 warn!(
-                    "Timed-out placement batch candidate: hwnd={:#x} class={} title={} executable={}",
+                    "Timed-out placement batch candidate (not a proven blocker): hwnd={:#x} class={} title={} executable={}",
                     candidate.hwnd,
                     log_text::name(candidate.class_name.as_deref().unwrap_or("")),
                     log_text::title(candidate.title.as_deref().unwrap_or("")),
