@@ -2104,6 +2104,25 @@ fn flush_drag_hint(state: &mut AppState, overlay: &Option<OverlayWindow>) {
     }
 }
 
+/// Grace delay when `WM_DISPLAYCHANGE` reports fewer live monitors than tracked
+/// so brief 1-2s HDMI/DP wake flaps do not migrate windows onto the primary
+/// monitor before the display reconnects.
+const MONITOR_REMOVAL_GRACE_MS: u64 = 3000;
+
+fn display_change_debounce_ms(
+    is_work_area_only: bool,
+    live_monitor_count: Option<usize>,
+    known_monitor_count: usize,
+) -> u64 {
+    if is_work_area_only {
+        180
+    } else if live_monitor_count.is_some_and(|live| live < known_monitor_count) {
+        MONITOR_REMOVAL_GRACE_MS
+    } else {
+        500
+    }
+}
+
 async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent) {
     // Debounce DisplayChange / WorkAreaChanged into a single reconcile.
     // Contrast/DPI changes fire multiple WM_DISPLAYCHANGE messages with
@@ -2117,7 +2136,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
         WindowEvent::DisplayChange | WindowEvent::WorkAreaChanged
     ) {
         leopardwm_platform_win32::clear_inset_cache();
-        let locked = {
+        let (locked, known_monitor_count) = {
             let mut state = ctx.state.lock().await;
             state.refresh_high_contrast();
             state.invalidate_physical_display_change();
@@ -2131,7 +2150,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             if state.session_locked {
                 state.display_change_deferred_while_locked = true;
             }
-            state.session_locked
+            (state.session_locked, state.monitors.len())
         };
         if let Some(handle) = ctx.display_change_timer.take() {
             handle.abort();
@@ -2140,12 +2159,26 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             return;
         }
         // A work-area change coalesces fast; a topology/DPI change needs to
-        // settle. Take the longer of the two if both are in flight.
-        let debounce_ms = if matches!(win_event, WindowEvent::WorkAreaChanged) {
-            180
+        // settle. When a monitor disappears (e.g. a 1-2s HDMI/DP wake flap),
+        // wait a longer grace period before migrating its windows onto primary.
+        let is_work_area_only = matches!(win_event, WindowEvent::WorkAreaChanged);
+        let live_monitor_count = if is_work_area_only {
+            None
         } else {
-            500
+            leopardwm_platform_win32::enumerate_monitors()
+                .ok()
+                .map(|monitors| monitors.len())
         };
+        let debounce_ms =
+            display_change_debounce_ms(is_work_area_only, live_monitor_count, known_monitor_count);
+        if debounce_ms == MONITOR_REMOVAL_GRACE_MS {
+            info!(
+                "Monitor count dropped ({} -> {}); waiting {}ms grace period before reconciling",
+                known_monitor_count,
+                live_monitor_count.unwrap_or(0),
+                debounce_ms
+            );
+        }
         let dc_tx = ctx.event_tx.clone();
         *ctx.display_change_timer = Some(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
@@ -3859,12 +3892,14 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                 // is removed. A landing that timed out has paused tiling, which
                 // already released every source, so none is blocked again.
                 let mut exposed_ghosts = Vec::with_capacity(surviving.len());
+                let mut uncloaked_for_nudge = Vec::with_capacity(surviving.len());
                 if landing_ok {
                     for wid in &surviving {
                         if state.physical_landing_is_safe_to_expose(*wid) {
                             leopardwm_platform_win32::unmark_ghost_cloaked(*wid);
                             leopardwm_platform_win32::apply_cloak_state(*wid);
                             exposed_ghosts.push(*wid);
+                            uncloaked_for_nudge.push(*wid);
                         } else {
                             warn!(
                                 "Ghost source {} remains blocked after an unconfirmed physical landing",
@@ -3883,8 +3918,12 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                             leopardwm_platform_win32::unmark_ghost_cloaked(wid);
                             leopardwm_platform_win32::apply_cloak_state(wid);
                             state.ghost_sources_pending_safe_landing.remove(&wid);
+                            uncloaked_for_nudge.push(wid);
                         }
                     }
+                    leopardwm_platform_win32::nudge_uncloaked_sticky_compositor_windows(
+                        &uncloaked_for_nudge,
+                    );
                 } else if !state.paused {
                     state
                         .ghost_sources_pending_safe_landing
@@ -4141,6 +4180,11 @@ async fn handle_display_change_settled(ctx: &mut EventLoopCtx<'_>) {
     // constraints are invalidated for every settled work-area change.
     state.invalidate_display_change_constraints(needs_full);
     state.display_change_needs_full = false;
+    if needs_full {
+        // Topology/DPI changes and wake/reconnects can leave Chromium/Electron
+        // swap chains blank until they receive a real size delta.
+        state.post_animation_nudge_pending = true;
+    }
     state.handle_window_event(WindowEvent::DisplayChange);
     flush_drag_hint(&mut state, ctx.snap_hint_overlay);
     state.refresh_reduce_motion();
@@ -4776,4 +4820,21 @@ async fn main() -> Result<()> {
 
     info!("LeopardWM daemon shutting down.");
     Ok(())
+}
+
+#[cfg(test)]
+mod display_change_debounce_tests {
+    use super::{display_change_debounce_ms, MONITOR_REMOVAL_GRACE_MS};
+
+    #[test]
+    fn monitor_drop_uses_grace_period_and_reconnect_uses_normal_debounce() {
+        assert_eq!(display_change_debounce_ms(true, Some(2), 3), 180);
+        assert_eq!(
+            display_change_debounce_ms(false, Some(2), 3),
+            MONITOR_REMOVAL_GRACE_MS
+        );
+        assert_eq!(display_change_debounce_ms(false, Some(3), 3), 500);
+        assert_eq!(display_change_debounce_ms(false, Some(4), 3), 500);
+        assert_eq!(display_change_debounce_ms(false, None, 3), 500);
+    }
 }

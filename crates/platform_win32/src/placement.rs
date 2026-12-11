@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClassNameW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, SendMessageTimeoutW, SetWindowPos,
-    SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_NULL,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
+    SetWindowPos, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_ASYNCWINDOWPOS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_NULL,
 };
 
 static OWN_PID: OnceLock<u32> = OnceLock::new();
@@ -1103,7 +1103,7 @@ fn apply_placements_inner(
             .collect();
         let nudge_targets: Vec<NudgeTarget> = landed
             .iter()
-            .filter(|e| e.w > 1)
+            .filter(|e| e.w > 1 && !ghost_cloaked_contains(e.window_id))
             .map(|e| NudgeTarget {
                 window_id: e.window_id,
                 hwnd: e.hwnd,
@@ -3298,11 +3298,19 @@ struct NudgeTarget {
 /// to the layout-requested size. The compositor sees two size-changes and
 /// rebuilds the swap chain, resolving the stuck-interim-size bug.
 /// Returns the targets whose identity changed before or during their nudge.
+/// Frame gap between `(w - 1)` and `w` in the sticky-compositor nudge so
+/// Chromium's separate GPU process observes the size delta instead of
+/// coalescing back-to-back synchronous `SetWindowPos` calls into a no-op.
+#[cfg(not(test))]
+const STICKY_COMPOSITOR_NUDGE_GAP: std::time::Duration = std::time::Duration::from_millis(16);
+
 fn nudge_sticky_compositor_windows(
     targets: &[NudgeTarget],
     pre_move_windows: &HashMap<WindowId, PreMoveWindow>,
 ) -> HashSet<WindowId> {
     let mut rejected = HashSet::new();
+    let mut nudged: Vec<(&NudgeTarget, &PreMoveWindow)> = Vec::new();
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
     for t in targets {
         let Some(expected) = pre_move_windows.get(&t.window_id) else {
             rejected.insert(t.window_id);
@@ -3312,11 +3320,9 @@ fn nudge_sticky_compositor_windows(
             rejected.insert(t.window_id);
             continue;
         }
-        let class = &expected.class;
-        if !is_sticky_compositor_class(class) {
+        if !is_sticky_compositor_class(&expected.class) {
             continue;
         }
-        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
         unsafe {
             crate::window_ops::record_set_window_pos(
                 "placement::nudge_sticky_w_minus_1",
@@ -3326,15 +3332,24 @@ fn nudge_sticky_compositor_windows(
             if SetWindowPos(t.hwnd, None, t.x, t.y, t.w - 1, t.h, flags).is_err() {
                 continue;
             }
-            // Re-validate the HWND between the pair: the first SetWindowPos
-            // pumps messages on the target thread and can cause the window to
-            // be destroyed; the handle could be recycled for an unrelated
-            // window before the restore call lands. If the identity or class
-            // changed, leave the target at w-1 rather than resize another window.
-            if !expected.matches(t.hwnd) {
-                rejected.insert(t.window_id);
-                continue;
-            }
+        }
+        nudged.push((t, expected));
+    }
+    #[cfg(not(test))]
+    if !nudged.is_empty() {
+        std::thread::sleep(STICKY_COMPOSITOR_NUDGE_GAP);
+    }
+    for (t, expected) in nudged {
+        // Re-validate the HWND between the pair: the first SetWindowPos
+        // pumps messages on the target thread and can cause the window to
+        // be destroyed; the handle could be recycled for an unrelated
+        // window before the restore call lands. If the identity or class
+        // changed, leave the target at w-1 rather than resize another window.
+        if !expected.matches(t.hwnd) {
+            rejected.insert(t.window_id);
+            continue;
+        }
+        unsafe {
             crate::window_ops::record_set_window_pos(
                 "placement::nudge_sticky_restore",
                 t.hwnd,
@@ -3346,18 +3361,178 @@ fn nudge_sticky_compositor_windows(
                 // is diagnosable; the next apply will correct geometry.
                 tracing::warn!(
                     "Nudge restore SetWindowPos failed for hwnd={:?} class={} — window left at w-1 until next apply: {:?}",
-                    t.hwnd, log_text::name(class), e
+                    t.hwnd, log_text::name(&expected.class), e
                 );
                 continue;
             }
         }
         tracing::debug!(
             "Nudged sticky-compositor window (class={}, hwnd={:?})",
-            log_text::name(class),
+            log_text::name(&expected.class),
             t.hwnd
         );
     }
     rejected
+}
+
+/// Nudge newly-uncloaked sticky-compositor windows (Chromium/Electron/etc.)
+/// after a ghost animation finishes or aborts.
+///
+/// While a window is ghost-cloaked (`DWMWA_CLOAK = 1`), Chromium throttles its
+/// compositor and can ignore a synchronous `(w - 1) -> w` nudge fired during
+/// `apply_layout()`. Running the nudge *after* `unmark_ghost_cloaked` +
+/// `apply_cloak_state` (on a short background thread so the daemon event loop
+/// is never blocked) forces a fresh swap-chain commit while the fading ghost
+/// thumbnail still covers the 1px delta. If a newer move/resize changes the
+/// window rect during the 16ms gap, the restore is skipped so we never clobber
+/// a concurrent move.
+pub fn nudge_uncloaked_sticky_compositor_windows(window_ids: &[WindowId]) {
+    if window_ids.is_empty() {
+        return;
+    }
+    struct SendNudgeTarget {
+        window_id: WindowId,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    }
+    let mut targets: Vec<(SendNudgeTarget, PreMoveWindow)> = Vec::new();
+    for &wid in window_ids {
+        if ghost_cloaked_contains(wid) || global_cloaked_contains(wid) {
+            continue;
+        }
+        let Ok(hwnd) = window_id_to_hwnd(wid) else {
+            continue;
+        };
+        let eligible = unsafe {
+            IsWindow(Some(hwnd)).as_bool()
+                && IsWindowVisible(hwnd).as_bool()
+                && !IsIconic(hwnd).as_bool()
+                && !IsZoomed(hwnd).as_bool()
+        };
+        if !eligible {
+            continue;
+        }
+        let class = window_class_name(hwnd);
+        if !is_sticky_compositor_class(&class) {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            continue;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 1 || h <= 0 {
+            continue;
+        }
+        let expected = PreMoveWindow {
+            class,
+            identity: capture_window_identity(hwnd),
+        };
+        targets.push((
+            SendNudgeTarget {
+                window_id: wid,
+                x: rect.left,
+                y: rect.top,
+                w,
+                h,
+            },
+            expected,
+        ));
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let run = move || {
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let mut nudged: Vec<(SendNudgeTarget, PreMoveWindow)> = Vec::new();
+        for (t, expected) in targets {
+            let Ok(hwnd) = window_id_to_hwnd(t.window_id) else {
+                continue;
+            };
+            if !expected.matches(hwnd)
+                || ghost_cloaked_contains(t.window_id)
+                || global_cloaked_contains(t.window_id)
+            {
+                continue;
+            }
+            let mut cur = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut cur) }.is_err() {
+                continue;
+            }
+            if cur.left != t.x
+                || cur.top != t.y
+                || (cur.right - cur.left) != t.w
+                || (cur.bottom - cur.top) != t.h
+            {
+                continue;
+            }
+            unsafe {
+                crate::window_ops::record_set_window_pos(
+                    "placement::post_uncloak_nudge_w_minus_1",
+                    hwnd,
+                    flags,
+                );
+                if SetWindowPos(hwnd, None, t.x, t.y, t.w - 1, t.h, flags).is_err() {
+                    continue;
+                }
+            }
+            nudged.push((t, expected));
+        }
+        #[cfg(not(test))]
+        if !nudged.is_empty() {
+            std::thread::sleep(STICKY_COMPOSITOR_NUDGE_GAP);
+        }
+        for (t, expected) in nudged {
+            let Ok(hwnd) = window_id_to_hwnd(t.window_id) else {
+                continue;
+            };
+            if !expected.matches(hwnd) {
+                continue;
+            }
+            let mut cur = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut cur) }.is_err() {
+                continue;
+            }
+            // Only restore if nothing else moved or resized the window during the gap.
+            if cur.left != t.x
+                || cur.top != t.y
+                || (cur.right - cur.left) != t.w - 1
+                || (cur.bottom - cur.top) != t.h
+            {
+                continue;
+            }
+            unsafe {
+                crate::window_ops::record_set_window_pos(
+                    "placement::post_uncloak_nudge_restore",
+                    hwnd,
+                    flags,
+                );
+                if let Err(e) = SetWindowPos(hwnd, None, t.x, t.y, t.w, t.h, flags) {
+                    tracing::warn!(
+                        "Post-uncloak nudge restore failed for hwnd={:?} class={}: {:?}",
+                        hwnd,
+                        log_text::name(&expected.class),
+                        e
+                    );
+                }
+            }
+        }
+    };
+
+    #[cfg(not(test))]
+    {
+        let _ = std::thread::Builder::new()
+            .name("lwm-compositor-nudge".to_string())
+            .spawn(run);
+    }
+    #[cfg(test)]
+    {
+        run();
+    }
 }
 
 type InsetMap = HashMap<WindowId, (i32, i32, i32, i32)>;
@@ -6420,6 +6595,81 @@ pub(crate) mod tests {
             assert_eq!(RESIZES.get(), expected_resizes);
             assert_eq!(window.rect().width, expected_width);
         }
+    }
+
+    #[test]
+    fn nudge_uncloaked_sticky_compositor_skips_cloaked_and_restores_visible_width() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, RegisterClassW, ShowWindow, SW_SHOWNOACTIVATE,
+            WNDCLASSW, WS_POPUP,
+        };
+
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class = w!("Chrome_WidgetWin_1");
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                lpszClassName: class,
+                ..Default::default()
+            });
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class,
+                None,
+                WS_POPUP,
+                -20000,
+                -20000,
+                160,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let window = HiddenPopup {
+            hwnd,
+            id: hwnd.0 as usize as u64,
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        // Still ghost-cloaked -> must skip without resizing.
+        mark_ghost_cloaked(window.id);
+        let before_cloaked = crate::window_ops::snapshot();
+        nudge_uncloaked_sticky_compositor_windows(&[window.id]);
+        let after_cloaked = crate::window_ops::snapshot();
+        assert_eq!(
+            after_cloaked.self_ops.move_resize - before_cloaked.self_ops.move_resize,
+            0,
+            "ghost-cloaked window must not be nudged before uncloaking"
+        );
+
+        // Uncloaked -> must run (w - 1 -> w) and end at the exact original width.
+        unmark_ghost_cloaked(window.id);
+        let before_uncloaked = crate::window_ops::snapshot();
+        nudge_uncloaked_sticky_compositor_windows(&[window.id]);
+        let after_uncloaked = crate::window_ops::snapshot();
+        assert_eq!(
+            after_uncloaked.self_ops.move_resize - before_uncloaked.self_ops.move_resize,
+            2,
+            "uncloaked sticky-compositor window must receive w-1 and restore SetWindowPos"
+        );
+        assert_eq!(window.rect().width, 160);
     }
 
     #[test]
