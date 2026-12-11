@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
     PostThreadMessageW, RegisterClassW, UnregisterClassW, MSG, WM_USER, WM_WTSSESSION_CHANGE,
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WTS_CONSOLE_CONNECT,
-    WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
+    WTS_REMOTE_CONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 /// Window message asking whether an interactive session may end.
@@ -45,10 +45,16 @@ const PBT_APMSUSPEND: usize = 0x4;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
 const PBT_APMRESUMESUSPEND: usize = 0x7;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuspendResumeEvent {
     Suspend,
     Resume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLockEvent {
+    Locked,
+    Unlocked,
 }
 
 thread_local! {
@@ -56,6 +62,9 @@ thread_local! {
 }
 
 static SUSPEND_RESUME_SENDER: std::sync::Mutex<Option<mpsc::Sender<SuspendResumeEvent>>> =
+    std::sync::Mutex::new(None);
+
+static SESSION_LOCK_SENDER: std::sync::Mutex<Option<mpsc::Sender<SessionLockEvent>>> =
     std::sync::Mutex::new(None);
 
 /// Unique identifier for a registered hotkey.
@@ -269,6 +278,18 @@ pub fn set_suspend_resume_sender(
     Ok(())
 }
 
+/// Register a sender for interactive session lock/unlock events.
+///
+/// The system-event window forwards `WM_WTSSESSION_CHANGE` lock/unlock
+/// notifications through this sender. Call this before `register_system_events`.
+pub fn set_session_lock_sender(sender: mpsc::Sender<SessionLockEvent>) -> Result<(), Win32Error> {
+    let mut guard = SESSION_LOCK_SENDER.lock().map_err(|_| {
+        Win32Error::HookInstallFailed("Session lock sender mutex poisoned".to_string())
+    })?;
+    *guard = Some(sender);
+    Ok(())
+}
+
 /// Close daemon-owned forwarding channels only at final shutdown, not window recreation.
 pub fn clear_system_event_senders() {
     DISPLAY_CHANGE_SENDER
@@ -276,6 +297,10 @@ pub fn clear_system_event_senders() {
         .unwrap_or_else(|e| e.into_inner())
         .take();
     SUSPEND_RESUME_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    SESSION_LOCK_SENDER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
@@ -543,12 +568,29 @@ fn sysevent_window_proc_inner(
             }
             windows::Win32::Foundation::LRESULT(0)
         }
+        WM_WTSSESSION_CHANGE if wparam.0 == WTS_SESSION_LOCK as usize => {
+            tracing::info!("Session locked (WTS_SESSION_LOCK)");
+            let guard = SESSION_LOCK_SENDER
+                .lock()
+                .unwrap_or_else(recover_poisoned_mutex);
+            if let Some(sender) = guard.as_ref() {
+                let _ = sender.send(SessionLockEvent::Locked);
+            }
+            windows::Win32::Foundation::LRESULT(0)
+        }
         WM_WTSSESSION_CHANGE
             if wparam.0 == WTS_SESSION_UNLOCK as usize
                 || wparam.0 == WTS_CONSOLE_CONNECT as usize
                 || wparam.0 == WTS_REMOTE_CONNECT as usize =>
         {
+            tracing::info!("Session unlocked/connected (WM_WTSSESSION_CHANGE={})", wparam.0);
             crate::keyboard_hook::reset_focus_lock_state();
+            let guard = SESSION_LOCK_SENDER
+                .lock()
+                .unwrap_or_else(recover_poisoned_mutex);
+            if let Some(sender) = guard.as_ref() {
+                let _ = sender.send(SessionLockEvent::Unlocked);
+            }
             windows::Win32::Foundation::LRESULT(0)
         }
         WM_POWERBROADCAST => {
@@ -869,15 +911,21 @@ mod tests {
             .lock()
             .unwrap_or_else(recover_poisoned_mutex)
             .take();
+        let session_lock_previous = SESSION_LOCK_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex)
+            .take();
         let power_previous = POWER_STATE_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex)
             .take();
         let (display_tx, display_rx) = mpsc::channel();
         let (suspend_tx, suspend_rx) = mpsc::channel();
+        let (session_lock_tx, session_lock_rx) = mpsc::channel();
         let (power_tx, power_rx) = mpsc::channel();
         set_display_change_sender(display_tx).unwrap();
         set_suspend_resume_sender(suspend_tx).unwrap();
+        set_session_lock_sender(session_lock_tx).unwrap();
         set_power_state_sender(power_tx).unwrap();
 
         clear_system_event_senders();
@@ -885,6 +933,7 @@ mod tests {
         let bound = std::time::Duration::from_secs(1);
         let display = display_rx.recv_timeout(bound);
         let suspend = suspend_rx.recv_timeout(bound);
+        let session_lock = session_lock_rx.recv_timeout(bound);
         let power = power_rx.recv_timeout(bound);
         *DISPLAY_CHANGE_SENDER
             .lock()
@@ -892,10 +941,17 @@ mod tests {
         *SUSPEND_RESUME_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex) = suspend_previous;
+        *SESSION_LOCK_SENDER
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex) = session_lock_previous;
         *POWER_STATE_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex) = power_previous;
         assert_eq!(display.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(
+            session_lock.unwrap_err(),
+            mpsc::RecvTimeoutError::Disconnected
+        );
         assert_eq!(suspend.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
         assert_eq!(power.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
     }

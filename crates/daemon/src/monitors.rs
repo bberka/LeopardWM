@@ -110,13 +110,13 @@ impl<'a> MonitorIdentities<'a> {
         &self,
         new_identities: &Self,
         added: &[&MonitorInfo],
-        new_ids: &HashSet<MonitorId>,
+        retained_ids: &HashSet<MonitorId>,
         stashes: &HashMap<String, StashedMonitorLayout>,
     ) -> HashMap<MonitorId, AssignedSource> {
         let sources: Vec<_> = self
             .monitors
             .iter()
-            .filter(|m| !new_ids.contains(&m.id))
+            .filter(|m| !retained_ids.contains(&m.id))
             .map(|m| LayoutSource::Live(m.id, self.identity(m)))
             .chain(
                 stashes
@@ -283,11 +283,22 @@ impl AppState {
     pub(crate) fn restore_stashed_monitor_layout(
         &mut self,
         monitor: &MonitorInfo,
+        stash: StashedMonitorLayout,
+    ) -> i32 {
+        let mut empty = HashMap::new();
+        self.restore_stashed_monitor_layout_with_displaced(monitor, stash, &mut empty)
+    }
+
+    fn restore_stashed_monitor_layout_with_displaced(
+        &mut self,
+        monitor: &MonitorInfo,
         mut stash: StashedMonitorLayout,
+        displaced_workspaces: &mut HashMap<MonitorId, Vec<Workspace>>,
     ) -> i32 {
         let allowed: HashSet<u64> = self
             .workspaces
             .values()
+            .chain(displaced_workspaces.values())
             .flatten()
             .flat_map(|ws| ws.all_window_ids())
             .collect();
@@ -314,7 +325,11 @@ impl AppState {
             .iter()
             .flat_map(|w| w.all_window_ids())
             .collect();
-        for ws_vec in self.workspaces.values_mut() {
+        for ws_vec in self
+            .workspaces
+            .values_mut()
+            .chain(displaced_workspaces.values_mut())
+        {
             for ws in ws_vec {
                 for &wid in &returning {
                     let _ = ws.remove_window(wid);
@@ -372,13 +387,33 @@ impl AppState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn reconcile_monitors(&mut self, new_monitors: Vec<MonitorInfo>) {
         self.learn_ignore_monitor_paths(&new_monitors);
         let old_monitors: Vec<_> = self.monitors.values().cloned().collect();
         let old_identities = MonitorIdentities::new(&old_monitors);
         let new_identities = MonitorIdentities::new(&new_monitors);
-        let new_ids: HashSet<MonitorId> = new_monitors.iter().map(|m| m.id).collect();
         let old_ids: HashSet<MonitorId> = self.monitors.keys().copied().collect();
+        // A monitor with the same HMONITOR ID is only retained in-place when
+        // its hardware monitor_path did not change. Windows can reuse an
+        // existing HMONITOR handle for a different physical display across
+        // lock/sleep/wake cycles; treating such a handle as unchanged would
+        // silently swap workspaces between physical screens.
+        let retained_ids: HashSet<MonitorId> = new_monitors
+            .iter()
+            .filter(|new_m| {
+                self.monitors.get(&new_m.id).is_some_and(|old_m| {
+                    match (
+                        old_identities.usable_path(old_m),
+                        new_identities.usable_path(new_m),
+                    ) {
+                        (Some(old_path), Some(new_path)) => old_path == new_path,
+                        _ => true,
+                    }
+                })
+            })
+            .map(|m| m.id)
+            .collect();
         let old_viewport_widths: HashMap<MonitorId, i32> = self
             .monitors
             .iter()
@@ -386,6 +421,7 @@ impl AppState {
             .collect();
         let mut source_viewport_widths: HashMap<MonitorId, i32> = new_monitors
             .iter()
+            .filter(|monitor| retained_ids.contains(&monitor.id))
             .filter_map(|monitor| {
                 old_viewport_widths
                     .get(&monitor.id)
@@ -395,19 +431,20 @@ impl AppState {
 
         let added: Vec<_> = new_monitors
             .iter()
-            .filter(|m| !old_ids.contains(&m.id))
+            .filter(|m| !retained_ids.contains(&m.id))
             .collect();
         let assignments = old_identities.assign_added(
             &new_identities,
             &added,
-            &new_ids,
+            &retained_ids,
             &self.stashed_monitor_layouts,
         );
 
-        // Re-key live layouts when only monitor handles or names changed.
-        if new_ids != old_ids && new_monitors.len() == self.monitors.len() {
-            let mut remap: HashMap<_, _> =
-                old_ids.intersection(&new_ids).map(|&id| (id, id)).collect();
+        // Re-key live layouts when only monitor handles or names changed
+        // (including when Windows reuses an HMONITOR handle for a different
+        // physical monitor).
+        if retained_ids.len() < self.monitors.len() && new_monitors.len() == self.monitors.len() {
+            let mut remap: HashMap<_, _> = retained_ids.iter().map(|&id| (id, id)).collect();
             for (&new_id, source) in &assignments {
                 if let AssignedSource::Live(old_id) = source {
                     remap.insert(*old_id, new_id);
@@ -470,84 +507,117 @@ impl AppState {
             .or_else(|| new_monitors.first())
             .map(|m| m.id);
 
-        // Handle added monitors - create new workspaces FIRST so migration
-        // targets exist even when all old monitors are replaced with new ones.
-        for monitor in &new_monitors {
-            if !old_ids.contains(&monitor.id) {
-                if let Some(stash) = assignments
-                    .get(&monitor.id)
-                    .and_then(|source| match source {
-                        AssignedSource::Stash(key) => self.stashed_monitor_layouts.remove(key),
-                        AssignedSource::Live(_) => None,
-                    })
-                {
-                    let source_width = self.restore_stashed_monitor_layout(monitor, stash);
-                    source_viewport_widths.insert(monitor.id, source_width);
-                    continue;
+        let old_focused_monitor = self.focused_monitor;
+        let mut adopted_focused_monitor: Option<MonitorId> = None;
+
+        // Move non-retained old monitor state into temporary maps so a reused
+        // HMONITOR handle in `new_monitors` cannot collide with the old
+        // monitor that previously held that handle.
+        let mut displaced_workspaces: HashMap<MonitorId, Vec<Workspace>> = HashMap::new();
+        let mut displaced_active: HashMap<MonitorId, usize> = HashMap::new();
+        let mut displaced_previous: HashMap<MonitorId, usize> = HashMap::new();
+        for &old_id in &old_ids {
+            if !retained_ids.contains(&old_id) {
+                if let Some(ws) = self.workspaces.remove(&old_id) {
+                    displaced_workspaces.insert(old_id, ws);
                 }
-                // Same-pass handle change: the same physical monitor is being
-                // removed elsewhere in this reconcile with a
-                // different HMONITOR. Adopt its live layout directly instead of
-                // recreating it, generalizing the count-unchanged re-key branch to
-                // the count-changed case (e.g. a dock event that also adds a
-                // monitor). The removed loop then finds nothing to migrate for it.
-                if let Some(&AssignedSource::Live(old_id)) = assignments.get(&monitor.id) {
-                    if let Some(ws) = self.workspaces.remove(&old_id) {
-                        if let Some(&source_width) = old_viewport_widths.get(&old_id) {
-                            source_viewport_widths.insert(monitor.id, source_width);
-                        }
-                        let idx = self.active_workspace.remove(&old_id).unwrap_or(0);
-                        if let Some(previous) = self.previous_workspace.remove(&old_id) {
-                            self.previous_workspace.insert(monitor.id, previous);
-                        }
-                        let clamped = idx.min(ws.len().saturating_sub(1));
-                        if self.focused_monitor == old_id {
-                            self.focused_monitor = monitor.id;
-                        }
-                        info!(
-                            "Adopted live layout from monitor {} to {} ({}) across a handle change",
-                            old_id,
-                            monitor.id,
-                            log_text::name(&monitor.device_name)
-                        );
-                        self.workspaces.insert(monitor.id, ws);
-                        self.active_workspace.insert(monitor.id, clamped);
-                        continue;
-                    }
+                if let Some(idx) = self.active_workspace.remove(&old_id) {
+                    displaced_active.insert(old_id, idx);
                 }
-                source_viewport_widths.insert(monitor.id, monitor.work_area.width);
-                let params = ScaledLayoutParams::from_config(
-                    &self.config.layout,
-                    &self.config.appearance,
-                    monitor.scale_factor,
-                    monitor.work_area.width,
-                    monitor.is_primary,
-                );
-                let mut workspace = Workspace::with_directional_gaps(
-                    params.gap,
-                    params.outer_gap_left,
-                    params.outer_gap_right,
-                    params.outer_gap_top,
-                    params.outer_gap_bottom,
-                );
-                params.apply_to(&mut workspace, 0);
-                workspace.set_centering_mode(self.config.layout.centering_mode.into());
-                workspace.set_center_past_edges(self.config.layout.center_past_edges);
-                workspace.set_fit_unfocused(self.config.layout.fit_unfocused);
-                workspace
-                    .set_center_columns(self.config.layout.center_columns.center_columns.into());
-                workspace.set_reduce_motion(self.reduce_motion);
-                workspace.set_scroll_animation(
-                    self.config.animation.scroll_duration_ms,
-                    self.config.animation.easing,
-                );
-                self.workspaces.insert(monitor.id, vec![workspace]);
-                self.active_workspace.insert(monitor.id, 0);
-                info!("Created workspace for new monitor {}", monitor.id);
+                if let Some(idx) = self.previous_workspace.remove(&old_id) {
+                    displaced_previous.insert(old_id, idx);
+                }
             }
         }
 
-        for removed_id in old_ids.difference(&new_ids) {
+        // Handle added / re-keyed monitors FIRST so migration targets exist
+        // even when all old monitors are replaced with new ones.
+        // Pass 1: adopt live layouts across handle changes so they are in
+        // `self.workspaces` before any stash restore or migration runs.
+        for monitor in &new_monitors {
+            if retained_ids.contains(&monitor.id) {
+                continue;
+            }
+            if let Some(&AssignedSource::Live(old_id)) = assignments.get(&monitor.id) {
+                if let Some(ws) = displaced_workspaces.remove(&old_id) {
+                    if let Some(&source_width) = old_viewport_widths.get(&old_id) {
+                        source_viewport_widths.insert(monitor.id, source_width);
+                    }
+                    let idx = displaced_active.remove(&old_id).unwrap_or(0);
+                    if let Some(previous) = displaced_previous.remove(&old_id) {
+                        self.previous_workspace.insert(monitor.id, previous);
+                    }
+                    let clamped = idx.min(ws.len().saturating_sub(1));
+                    if old_focused_monitor == old_id {
+                        adopted_focused_monitor = Some(monitor.id);
+                    }
+                    info!(
+                        "Adopted live layout from monitor {} to {} ({}) across a handle change",
+                        old_id,
+                        monitor.id,
+                        log_text::name(&monitor.device_name)
+                    );
+                    self.workspaces.insert(monitor.id, ws);
+                    self.active_workspace.insert(monitor.id, clamped);
+                }
+            }
+        }
+
+        // Pass 2: restore stashed layouts or create fresh workspaces for the
+        // remaining new monitors.
+        for monitor in &new_monitors {
+            if retained_ids.contains(&monitor.id) || self.workspaces.contains_key(&monitor.id) {
+                continue;
+            }
+            if let Some(stash) = assignments
+                .get(&monitor.id)
+                .and_then(|source| match source {
+                    AssignedSource::Stash(key) => self.stashed_monitor_layouts.remove(key),
+                    AssignedSource::Live(_) => None,
+                })
+            {
+                let source_width = self.restore_stashed_monitor_layout_with_displaced(
+                    monitor,
+                    stash,
+                    &mut displaced_workspaces,
+                );
+                source_viewport_widths.insert(monitor.id, source_width);
+                continue;
+            }
+            source_viewport_widths.insert(monitor.id, monitor.work_area.width);
+            let params = ScaledLayoutParams::from_config(
+                &self.config.layout,
+                &self.config.appearance,
+                monitor.scale_factor,
+                monitor.work_area.width,
+                monitor.is_primary,
+            );
+            let mut workspace = Workspace::with_directional_gaps(
+                params.gap,
+                params.outer_gap_left,
+                params.outer_gap_right,
+                params.outer_gap_top,
+                params.outer_gap_bottom,
+            );
+            params.apply_to(&mut workspace, 0);
+            workspace.set_centering_mode(self.config.layout.centering_mode.into());
+            workspace.set_center_past_edges(self.config.layout.center_past_edges);
+            workspace.set_fit_unfocused(self.config.layout.fit_unfocused);
+            workspace.set_center_columns(self.config.layout.center_columns.center_columns.into());
+            workspace.set_reduce_motion(self.reduce_motion);
+            workspace.set_scroll_animation(
+                self.config.animation.scroll_duration_ms,
+                self.config.animation.easing,
+            );
+            self.workspaces.insert(monitor.id, vec![workspace]);
+            self.active_workspace.insert(monitor.id, 0);
+            info!("Created workspace for new monitor {}", monitor.id);
+        }
+
+        for removed_id in old_ids.difference(&retained_ids) {
+            let Some(old_ws_vec) = displaced_workspaces.remove(removed_id) else {
+                continue;
+            };
             let identity = self.monitors.get(removed_id).map(|m| {
                 (
                     m.device_name.clone(),
@@ -555,8 +625,8 @@ impl AppState {
                 )
             });
             let source_viewport_width = old_viewport_widths[removed_id];
-            let active_idx = self.active_workspace.get(removed_id).copied().unwrap_or(0);
-            if let Some(old_ws_vec) = self.workspaces.remove(removed_id) {
+            let active_idx = displaced_active.remove(removed_id).unwrap_or(0);
+            {
                 let mut tiled_window_ids = Vec::new();
                 let mut floating_windows = Vec::new();
                 let mut minimized_ids = Vec::new();
@@ -581,7 +651,10 @@ impl AppState {
                 if let Some(primary) = primary_id {
                     let primary_active_idx = self.active_workspace_idx(primary);
                     let source_wa = self.monitors.get(removed_id).map(|m| m.work_area);
-                    let target_wa = self.monitors.get(&primary).map(|m| m.work_area);
+                    let target_wa = new_monitors
+                        .iter()
+                        .find(|m| m.id == primary)
+                        .map(|m| m.work_area);
                     let migrated_width = new_monitors
                         .iter()
                         .find(|m| m.id == primary)
@@ -658,9 +731,6 @@ impl AppState {
                     }
                 }
             }
-            self.active_workspace.remove(removed_id);
-            self.previous_workspace.remove(removed_id);
-            self.monitors.remove(removed_id);
         }
 
         self.monitors = new_monitors.into_iter().map(|m| (m.id, m)).collect();
@@ -694,7 +764,11 @@ impl AppState {
             apply_reconciled_geometry(ws_vec, &params, source_viewport_width, viewport_width);
         }
 
-        if !self.monitors.contains_key(&self.focused_monitor) {
+        if let Some(new_focused) = adopted_focused_monitor {
+            self.focused_monitor = new_focused;
+        } else if !retained_ids.contains(&old_focused_monitor)
+            || !self.monitors.contains_key(&self.focused_monitor)
+        {
             self.focused_monitor = primary_id.unwrap_or(0);
         }
     }
