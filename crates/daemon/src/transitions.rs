@@ -365,13 +365,16 @@ impl AppState {
             .iter()
             .copied()
             .collect();
+        let mut uncloaked = Vec::new();
         for hwnd in pending {
             if self.physical_landing_is_safe_to_expose(hwnd) {
                 leopardwm_platform_win32::unmark_ghost_cloaked(hwnd);
                 leopardwm_platform_win32::apply_cloak_state(hwnd);
                 self.ghost_sources_pending_safe_landing.remove(&hwnd);
+                uncloaked.push(hwnd);
             }
         }
+        leopardwm_platform_win32::nudge_uncloaked_sticky_compositor_windows(&uncloaked);
     }
 
     pub(crate) fn stop_ghosting_window(&mut self, hwnd: u64) {
@@ -421,14 +424,17 @@ impl AppState {
         // synchronous physical landing confirms it remains inside its owner.
         // Safe sources can resume immediately; affected or invalidated sources
         // stay cloaked and are released by the next confirmed landing.
+        let mut uncloaked = Vec::new();
         for wid in &wids {
             if self.physical_landing_is_safe_to_expose(*wid) {
                 leopardwm_platform_win32::unmark_ghost_cloaked(*wid);
                 leopardwm_platform_win32::apply_cloak_state(*wid);
+                uncloaked.push(*wid);
             } else {
                 self.ghost_sources_pending_safe_landing.insert(*wid);
             }
         }
+        leopardwm_platform_win32::nudge_uncloaked_sticky_compositor_windows(&uncloaked);
 
         // Clear ghosted_wids on any still-live transition so
         // partition_for_animation no longer routes frames for them.
