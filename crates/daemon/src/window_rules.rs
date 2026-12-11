@@ -208,7 +208,9 @@ impl AppState {
     pub(crate) fn monitor_for_rule(&self, name: &str) -> Option<MonitorId> {
         self.monitors
             .values()
-            .filter(|m| monitor_matches_rule_name(name, &m.device_name, m.is_primary))
+            .filter(|m| {
+                monitor_matches_rule_name(name, &m.device_name, m.monitor_path.as_deref(), m.is_primary)
+            })
             .map(|m| m.id)
             .min()
     }
@@ -622,9 +624,16 @@ impl AppState {
     }
 }
 
-/// Whether an `open_on_monitor` value names this monitor: `"primary"`, or a
-/// display device name compared without case and without a leading `\.\`.
-fn monitor_matches_rule_name(rule: &str, device_name: &str, is_primary: bool) -> bool {
+/// Whether an `open_on_monitor` value names this monitor: `"primary"`, a
+/// display device name compared without case and without a leading `\.\`,
+/// the full hardware `monitor_path`, or an individual `#`-delimited hardware
+/// ID token from `monitor_path` (e.g. `"SAM727B"` or `"CSW1639"`).
+fn monitor_matches_rule_name(
+    rule: &str,
+    device_name: &str,
+    monitor_path: Option<&str>,
+    is_primary: bool,
+) -> bool {
     let rule = rule.trim();
     if rule.eq_ignore_ascii_case("primary") {
         return is_primary;
@@ -635,7 +644,25 @@ fn monitor_matches_rule_name(rule: &str, device_name: &str, is_primary: bool) ->
             .to_ascii_lowercase()
     };
     let rule_short = short(rule);
-    !rule_short.is_empty() && rule_short == short(device_name)
+    if rule_short.is_empty() {
+        return false;
+    }
+    if rule_short == short(device_name) {
+        return true;
+    }
+    if let Some(path) = monitor_path.filter(|p| !p.is_empty()) {
+        if path.eq_ignore_ascii_case(rule) {
+            return true;
+        }
+        if path
+            .split('#')
+            .skip(1)
+            .any(|segment| !segment.is_empty() && segment.eq_ignore_ascii_case(rule))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -644,37 +671,53 @@ mod open_on_monitor_tests {
 
     #[test]
     fn matches_primary_and_device_names_loosely() {
-        assert!(monitor_matches_rule_name("primary", r"\.\DISPLAY5", true));
-        assert!(!monitor_matches_rule_name("primary", r"\.\DISPLAY1", false));
-        assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", false));
+        assert!(monitor_matches_rule_name("primary", r"\.\DISPLAY5", None, true));
+        assert!(!monitor_matches_rule_name("primary", r"\.\DISPLAY1", None, false));
+        assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", None, false));
         // Real Win32 device names start with two backslashes.
         assert!(monitor_matches_rule_name(
             "DISPLAY6",
             r"\\.\DISPLAY6",
+            None,
             false
         ));
         assert!(!monitor_matches_rule_name(
             "DISPLAY6",
             r"\\.\DISPLAY1",
+            None,
             false
         ));
         assert!(monitor_matches_rule_name(
             r"\\.\DISPLAY6",
             r"\\.\DISPLAY6",
+            None,
             false
         ));
-        assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", false));
-        assert!(monitor_matches_rule_name("display1", r"\.\DISPLAY1", false));
+        assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", None, false));
+        assert!(monitor_matches_rule_name("display1", r"\.\DISPLAY1", None, false));
         assert!(monitor_matches_rule_name(
             r"\.\DISPLAY1",
             r"\.\DISPLAY1",
+            None,
             false
         ));
         assert!(!monitor_matches_rule_name(
             "DISPLAY2",
             r"\.\DISPLAY1",
+            None,
             false
         ));
-        assert!(!monitor_matches_rule_name("", r"\.\DISPLAY1", false));
+        assert!(!monitor_matches_rule_name("", r"\.\DISPLAY1", None, false));
+    }
+
+    #[test]
+    fn matches_monitor_path_and_hardware_id_token() {
+        let sam = r"\\?\DISPLAY#SAM727B#5&1301cea9&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert!(monitor_matches_rule_name("SAM727B", r"\\.\DISPLAY5", Some(sam), false));
+        assert!(monitor_matches_rule_name("sam727b", r"\\.\DISPLAY5", Some(sam), false));
+        assert!(monitor_matches_rule_name(sam, r"\\.\DISPLAY5", Some(sam), false));
+        assert!(!monitor_matches_rule_name("MSI3EA5", r"\\.\DISPLAY5", Some(sam), false));
+        // Must not match the leading `\\?\DISPLAY` prefix segment.
+        assert!(!monitor_matches_rule_name(r"\\?\DISPLAY", r"\\.\DISPLAY5", Some(sam), false));
     }
 }

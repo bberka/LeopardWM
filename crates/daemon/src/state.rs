@@ -595,6 +595,14 @@ pub(crate) struct AppState {
     /// column widths and shift partially-visible windows. Reset after the
     /// settle handler runs.
     pub(crate) display_change_needs_full: bool,
+    /// True while the interactive Windows session is locked (`WTS_SESSION_LOCK`
+    /// received, `WTS_SESSION_UNLOCK` not yet received). Display changes and
+    /// layout reconciliation are deferred until unlock so mid-lock monitor
+    /// sleep/wake cycles do not churn workspaces or place windows against the
+    /// lock desktop.
+    pub(crate) session_locked: bool,
+    /// Set when a display or work-area change arrived while `session_locked`.
+    pub(crate) display_change_deferred_while_locked: bool,
     pub(crate) drag_state: Option<DragState>,
     /// Last `(drag_hwnd, cursor_x)` where a live column reorder fired, used as
     /// directional hysteresis so uneven-width or `fit_unfocused` columns cannot
@@ -1196,6 +1204,8 @@ impl AppState {
             display_change_apply_retry_generation: 0,
             display_change_apply_retry_used: false,
             display_change_needs_full: false,
+            session_locked: false,
+            display_change_deferred_while_locked: false,
             drag_state: None,
             last_drag_reorder_x: None,
             resize_hwnd: None,

@@ -16636,6 +16636,158 @@ fn test_reconcile_handle_rekey_rescales_changed_width() {
 }
 
 #[test]
+fn test_reconcile_reused_hmonitor_and_swapped_device_names_follow_monitor_path() {
+    let laptop = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#CSW1639#1#{guid}".to_string()),
+        id: 10,
+        rect: Rect::new(3440, 135, 1920, 1200),
+        work_area: Rect::new(3440, 135, 1920, 1200),
+        is_primary: false,
+        device_name: r"\\.\DISPLAY10".to_string(),
+        scale_factor: 1.25,
+    };
+    let msi_before = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#MSI3EA5#1#{guid}".to_string()),
+        id: 50,
+        rect: Rect::new(0, 0, 3440, 1440),
+        work_area: Rect::new(0, 32, 3440, 1408),
+        is_primary: true,
+        device_name: r"\\.\DISPLAY5".to_string(),
+        scale_factor: 1.0,
+    };
+    let samsung_before = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#SAM727B#1#{guid}".to_string()),
+        id: 60,
+        rect: Rect::new(-1920, 191, 1920, 1080),
+        work_area: Rect::new(-1920, 191, 1920, 1080),
+        is_primary: false,
+        device_name: r"\\.\DISPLAY6".to_string(),
+        scale_factor: 1.0,
+    };
+    let mut state = AppState::new_with_config(
+        test_config(),
+        vec![laptop.clone(), msi_before, samsung_before],
+    );
+    state.workspaces.get_mut(&10).unwrap()[0]
+        .insert_window(101, Some(1904))
+        .unwrap();
+    state.workspaces.get_mut(&50).unwrap()[0]
+        .insert_window(201, Some(1711))
+        .unwrap();
+    state.workspaces.get_mut(&60).unwrap()[0]
+        .insert_window(301, Some(1908))
+        .unwrap();
+    state.focused_monitor = 50;
+
+    // Windows reuses HMONITOR 50 and \\.\DISPLAY5 for the Samsung, and gives
+    // the MSI primary a brand-new HMONITOR 99 with \\.\DISPLAY6.
+    let samsung_after = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#SAM727B#1#{guid}".to_string()),
+        id: 50,
+        rect: Rect::new(-1920, 191, 1920, 1080),
+        work_area: Rect::new(-1920, 191, 1920, 1080),
+        is_primary: false,
+        device_name: r"\\.\DISPLAY5".to_string(),
+        scale_factor: 1.0,
+    };
+    let msi_after = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#MSI3EA5#1#{guid}".to_string()),
+        id: 99,
+        rect: Rect::new(0, 0, 3440, 1440),
+        work_area: Rect::new(0, 32, 3440, 1408),
+        is_primary: true,
+        device_name: r"\\.\DISPLAY6".to_string(),
+        scale_factor: 1.0,
+    };
+
+    state.reconcile_monitors(vec![laptop, samsung_after, msi_after]);
+
+    // Every window must stay on its physical monitor without rescaling.
+    assert_eq!(state.workspaces[&10][0].all_window_ids(), vec![101]);
+    assert_eq!(state.workspaces[&99][0].all_window_ids(), vec![201]);
+    assert_eq!(state.workspaces[&99][0].columns()[0].width(), 1711);
+    assert_eq!(state.workspaces[&50][0].all_window_ids(), vec![301]);
+    assert_eq!(state.workspaces[&50][0].columns()[0].width(), 1908);
+    assert_eq!(state.focused_monitor, 99);
+}
+
+#[test]
+fn test_reconcile_disconnect_with_reused_hmonitor_migrates_removed_and_keeps_survivor() {
+    let laptop = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#CSW1639#1#{guid}".to_string()),
+        id: 10,
+        rect: Rect::new(3440, 135, 1920, 1200),
+        work_area: Rect::new(3440, 135, 1920, 1200),
+        is_primary: false,
+        device_name: r"\\.\DISPLAY10".to_string(),
+        scale_factor: 1.25,
+    };
+    let samsung_before = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#SAM727B#1#{guid}".to_string()),
+        id: 50,
+        rect: Rect::new(-1920, 191, 1920, 1080),
+        work_area: Rect::new(-1920, 191, 1920, 1080),
+        is_primary: false,
+        device_name: r"\\.\DISPLAY5".to_string(),
+        scale_factor: 1.0,
+    };
+    let msi_before = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#MSI3EA5#1#{guid}".to_string()),
+        id: 99,
+        rect: Rect::new(0, 0, 3440, 1440),
+        work_area: Rect::new(0, 32, 3440, 1408),
+        is_primary: true,
+        device_name: r"\\.\DISPLAY6".to_string(),
+        scale_factor: 1.0,
+    };
+    let mut state = AppState::new_with_config(
+        test_config(),
+        vec![laptop.clone(), samsung_before, msi_before],
+    );
+    state.workspaces.get_mut(&50).unwrap()[0]
+        .insert_window(301, Some(1908))
+        .unwrap();
+    state.workspaces.get_mut(&99).unwrap()[0]
+        .insert_window(201, Some(1711))
+        .unwrap();
+    state.focused_monitor = 99;
+
+    // Samsung disconnects; MSI takes over HMONITOR 50 and \\.\DISPLAY5.
+    let msi_after = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#MSI3EA5#1#{guid}".to_string()),
+        id: 50,
+        rect: Rect::new(0, 0, 3440, 1440),
+        work_area: Rect::new(0, 32, 3440, 1408),
+        is_primary: true,
+        device_name: r"\\.\DISPLAY5".to_string(),
+        scale_factor: 1.0,
+    };
+
+    state.reconcile_monitors(vec![laptop.clone(), msi_after.clone()]);
+
+    // MSI (now id 50) keeps its own window 201 and receives Samsung's migrated window 301.
+    let mut primary_windows = state.workspaces[&50][0].all_window_ids();
+    primary_windows.sort_unstable();
+    assert_eq!(primary_windows, vec![201, 301]);
+    assert_eq!(state.focused_monitor, 50);
+
+    // When Samsung reconnects under a new handle, its stashed layout restores cleanly.
+    let samsung_reconnected = MonitorInfo {
+        monitor_path: Some(r"\\?\DISPLAY#SAM727B#1#{guid}".to_string()),
+        id: 77,
+        rect: Rect::new(-1920, 191, 1920, 1080),
+        work_area: Rect::new(-1920, 191, 1920, 1080),
+        is_primary: false,
+        device_name: r"\\.\DISPLAY6".to_string(),
+        scale_factor: 1.0,
+    };
+    state.reconcile_monitors(vec![laptop, msi_after, samsung_reconnected]);
+
+    assert_eq!(state.workspaces[&50][0].all_window_ids(), vec![201]);
+    assert_eq!(state.workspaces[&77][0].all_window_ids(), vec![301]);
+}
+
+#[test]
 fn test_reconcile_remove_focused_monitor() {
     let mut state = AppState::new_with_config(test_config(), two_monitors());
     state.focused_monitor = 2;
