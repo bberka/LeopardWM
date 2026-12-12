@@ -328,7 +328,10 @@ pub fn enumerate_unmanaged_topmost_windows() -> Vec<(WindowId, Rect)> {
             return TRUE;
         }
         let list = &mut *(lparam.0 as *mut Vec<(WindowId, Rect)>);
-        list.push((hwnd_id, Rect::new(win_rect.left, win_rect.top, width, height)));
+        list.push((
+            hwnd_id,
+            Rect::new(win_rect.left, win_rect.top, width, height),
+        ));
         TRUE
     }
 

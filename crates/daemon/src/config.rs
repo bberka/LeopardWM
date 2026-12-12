@@ -1278,6 +1278,13 @@ pub struct WindowRule {
     #[serde(default)]
     pub open_on_monitor: Option<String>,
 
+    /// Minimize the window this many milliseconds after it loses focus, unless
+    /// it has regained focus by then. Unset (the default) never minimizes.
+    /// Also works on `action = "ignore"` rules, which is the intended use for
+    /// games.
+    #[serde(default)]
+    pub minimize_on_blur_ms: Option<u32>,
+
     /// When `open_on_workspace` names a workspace that is not active, switch
     /// to it (and focus the window) or open in the background. Unset follows
     /// `behavior.switch_to_rule_workspace`.
@@ -1663,6 +1670,8 @@ pub struct CompiledWindowRule {
     pub open_on_workspace: Option<usize>,
     /// Open on this monitor (`"primary"` or a display device name).
     pub open_on_monitor: Option<String>,
+    /// Minimize this many ms after losing focus.
+    pub minimize_on_blur_ms: Option<u32>,
     /// Per-rule override of `behavior.switch_to_rule_workspace`.
     pub switch_to_workspace: Option<bool>,
     /// Maximize the window's column after opening.
@@ -2262,6 +2271,7 @@ impl Config {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
+                minimize_on_blur_ms: rule.minimize_on_blur_ms,
                 switch_to_workspace: rule.switch_to_workspace,
                 open_maximized: rule.open_maximized,
                 column_width,
@@ -2302,6 +2312,7 @@ impl Config {
                 border_color_bgr: None,
                 open_on_workspace: None,
                 open_on_monitor: None,
+                minimize_on_blur_ms: None,
                 switch_to_workspace: None,
                 open_maximized: false,
                 column_width: None,
@@ -3743,6 +3754,7 @@ secondary_default_width_preset = 4
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
+            minimize_on_blur_ms: None,
             switch_to_workspace: None,
             row: None,
             sticky: false,
@@ -3775,6 +3787,7 @@ secondary_default_width_preset = 4
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
+            minimize_on_blur_ms: None,
             switch_to_workspace: None,
             row: None,
             sticky: false,
@@ -4012,6 +4025,7 @@ secondary_default_width_preset = 4
                 column_width: None,
                 open_in_column: None,
                 open_on_monitor: None,
+                minimize_on_blur_ms: None,
                 switch_to_workspace: None,
                 row: None,
                 sticky: false,
@@ -4034,6 +4048,7 @@ secondary_default_width_preset = 4
                 column_width: None,
                 open_in_column: None,
                 open_on_monitor: None,
+                minimize_on_blur_ms: None,
                 switch_to_workspace: None,
                 row: None,
                 sticky: false,
@@ -4071,6 +4086,7 @@ secondary_default_width_preset = 4
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
+            minimize_on_blur_ms: None,
             switch_to_workspace: None,
             row: None,
             sticky: false,
@@ -4101,6 +4117,7 @@ secondary_default_width_preset = 4
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
+            minimize_on_blur_ms: None,
             switch_to_workspace: None,
             row: None,
             sticky: false,
@@ -4131,6 +4148,7 @@ secondary_default_width_preset = 4
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
+            minimize_on_blur_ms: None,
             switch_to_workspace: None,
             row: None,
             sticky: false,
@@ -4162,6 +4180,7 @@ secondary_default_width_preset = 4
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
+            minimize_on_blur_ms: None,
             switch_to_workspace: None,
             row: None,
             sticky: false,
@@ -4204,6 +4223,7 @@ secondary_default_width_preset = 4
             column_width: None,
             open_in_column: None,
             open_on_monitor: None,
+            minimize_on_blur_ms: None,
             switch_to_workspace: None,
             row: None,
             sticky: false,
@@ -4601,6 +4621,7 @@ secondary_default_width_preset = 4
                     column_width: None,
                     open_in_column: None,
                     open_on_monitor: None,
+                    minimize_on_blur_ms: None,
                     switch_to_workspace: None,
                     row: None,
                     sticky: false,
@@ -4623,6 +4644,7 @@ secondary_default_width_preset = 4
                     column_width: None,
                     open_in_column: None,
                     open_on_monitor: None,
+                    minimize_on_blur_ms: None,
                     switch_to_workspace: None,
                     row: None,
                     sticky: false,
@@ -4754,6 +4776,7 @@ secondary_default_width_preset = 4
                     column_width: None,
                     open_in_column: None,
                     open_on_monitor: None,
+                    minimize_on_blur_ms: None,
                     switch_to_workspace: None,
                     row: None,
                     sticky: false,
@@ -4776,6 +4799,7 @@ secondary_default_width_preset = 4
                     column_width: None,
                     open_in_column: None,
                     open_on_monitor: None,
+                    minimize_on_blur_ms: None,
                     switch_to_workspace: None,
                     row: None,
                     sticky: false,
@@ -4877,6 +4901,7 @@ secondary_default_width_preset = 4
                     match_class: Some("A".to_string()),
                     open_in_column: Some(3),
                     open_on_monitor: None,
+                    minimize_on_blur_ms: None,
                     switch_to_workspace: None,
                     sticky: true,
                     ..Default::default()

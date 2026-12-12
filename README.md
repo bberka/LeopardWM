@@ -686,6 +686,15 @@ Windows with a title bar and minimize button but no resize frame or maximize but
 
 Set `open_on_monitor` in a window rule to open matching windows on one monitor instead of where Windows places them. The value is `"primary"` or a display device name such as `"DISPLAY1"` (case and a leading `\\.\` are ignored; `lwm query workspaces` lists the device names). Combine it with `open_on_workspace` to pick the workspace on that monitor. If that monitor is not connected, the window opens as it normally would. Sticky windows and windows being restored to a remembered slot ignore it. Windows does not keep `DISPLAYn` numbers stable across docks, reconnects, or driver updates, so a rule matching a numbered display can stop matching or open on whichever screen now has that name; use `"primary"` when you mean the main screen.
 
+Set `minimize_on_blur_ms` in a window rule to minimize matching windows that long (in milliseconds) after they lose focus. It is off unless set, and nothing is minimized if the window has regained focus by then, so a popup or Alt-Tab flicker does not minimize it. It also works on `action = "ignore"` rules, which suits games:
+
+```toml
+[[window_rules]]
+match_executable = "PathOfExile.exe"
+action = "ignore"
+minimize_on_blur_ms = 500
+```
+
 ```toml
 [[window_rules]]
 match_executable = "Discord.exe"

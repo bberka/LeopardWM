@@ -70,10 +70,9 @@ use leopardwm_platform_win32::{
     install_keyboard_hook, install_mouse_hook, overlay::OverlayWindow,
     register_gestures_with_raw_input, register_system_events, restore_windows_moved_offscreen,
     set_display_change_sender, set_dpi_awareness, set_high_process_priority,
-    set_power_state_sender, set_recording,
-    set_session_end_handler, uncloak_all_visible_windows, wait_for_window_style_requests,
-    GestureEvent, HotkeyBind, HotkeyId, KeyboardHookEvent, KeyboardHookHandle, Modifiers,
-    MonitorId, MonitorInfo, MouseHookHandle, WindowEvent,
+    set_power_state_sender, set_recording, set_session_end_handler, uncloak_all_visible_windows,
+    wait_for_window_style_requests, GestureEvent, HotkeyBind, HotkeyId, KeyboardHookEvent,
+    KeyboardHookHandle, Modifiers, MonitorId, MonitorInfo, MouseHookHandle, WindowEvent,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

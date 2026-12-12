@@ -2602,7 +2602,46 @@ impl AppState {
         self.recently_restored_managed_windows.contains_key(&hwnd)
     }
 
+    /// Minimize the window that just lost foreground when a matching rule sets
+    /// `minimize_on_blur_ms`. Re-checks after the delay so a transient focus
+    /// loss (popup, taskbar, Alt-Tab flicker) does not minimize it.
+    fn schedule_minimize_on_blur(&mut self, new_foreground: u64) {
+        let Some(prev) = self.last_foreground_hwnd.replace(new_foreground) else {
+            return;
+        };
+        if prev == new_foreground
+            || self
+                .compiled_rules
+                .iter()
+                .all(|r| r.minimize_on_blur_ms.is_none())
+        {
+            return;
+        }
+        let Some(info) = self.lookup_window_info(prev) else {
+            return;
+        };
+        let executable = get_process_executable(info.process_id).unwrap_or_default();
+        let size = Some(self.window_rule_size(&info.rect));
+        let Some(delay_ms) = self
+            .compiled_rules
+            .iter()
+            .find(|rule| rule.matches(&info.class_name, &info.title, &executable, size))
+            .and_then(|rule| rule.minimize_on_blur_ms)
+        else {
+            return;
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(delay_ms)));
+            if leopardwm_platform_win32::is_window_valid(prev)
+                && leopardwm_platform_win32::get_foreground_window() != Some(prev)
+            {
+                leopardwm_platform_win32::minimize_window_no_activate(prev);
+            }
+        });
+    }
+
     fn on_window_focused(&mut self, hwnd: u64, event_time_ms: u32) {
+        self.schedule_minimize_on_blur(hwnd);
         let skip_reveal = self
             .left_insert_focus_reveal_guards
             .remove(&hwnd)

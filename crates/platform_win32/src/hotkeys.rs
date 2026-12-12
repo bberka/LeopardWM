@@ -583,7 +583,10 @@ fn sysevent_window_proc_inner(
                 || wparam.0 == WTS_CONSOLE_CONNECT as usize
                 || wparam.0 == WTS_REMOTE_CONNECT as usize =>
         {
-            tracing::info!("Session unlocked/connected (WM_WTSSESSION_CHANGE={})", wparam.0);
+            tracing::info!(
+                "Session unlocked/connected (WM_WTSSESSION_CHANGE={})",
+                wparam.0
+            );
             crate::keyboard_hook::reset_focus_lock_state();
             let guard = SESSION_LOCK_SENDER
                 .lock()
