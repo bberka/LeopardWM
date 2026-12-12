@@ -209,7 +209,12 @@ impl AppState {
         self.monitors
             .values()
             .filter(|m| {
-                monitor_matches_rule_name(name, &m.device_name, m.monitor_path.as_deref(), m.is_primary)
+                monitor_matches_rule_name(
+                    name,
+                    &m.device_name,
+                    m.monitor_path.as_deref(),
+                    m.is_primary,
+                )
             })
             .map(|m| m.id)
             .min()
@@ -671,9 +676,24 @@ mod open_on_monitor_tests {
 
     #[test]
     fn matches_primary_and_device_names_loosely() {
-        assert!(monitor_matches_rule_name("primary", r"\.\DISPLAY5", None, true));
-        assert!(!monitor_matches_rule_name("primary", r"\.\DISPLAY1", None, false));
-        assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", None, false));
+        assert!(monitor_matches_rule_name(
+            "primary",
+            r"\.\DISPLAY5",
+            None,
+            true
+        ));
+        assert!(!monitor_matches_rule_name(
+            "primary",
+            r"\.\DISPLAY1",
+            None,
+            false
+        ));
+        assert!(monitor_matches_rule_name(
+            "DISPLAY1",
+            r"\.\DISPLAY1",
+            None,
+            false
+        ));
         // Real Win32 device names start with two backslashes.
         assert!(monitor_matches_rule_name(
             "DISPLAY6",
@@ -693,8 +713,18 @@ mod open_on_monitor_tests {
             None,
             false
         ));
-        assert!(monitor_matches_rule_name("DISPLAY1", r"\.\DISPLAY1", None, false));
-        assert!(monitor_matches_rule_name("display1", r"\.\DISPLAY1", None, false));
+        assert!(monitor_matches_rule_name(
+            "DISPLAY1",
+            r"\.\DISPLAY1",
+            None,
+            false
+        ));
+        assert!(monitor_matches_rule_name(
+            "display1",
+            r"\.\DISPLAY1",
+            None,
+            false
+        ));
         assert!(monitor_matches_rule_name(
             r"\.\DISPLAY1",
             r"\.\DISPLAY1",
@@ -712,12 +742,38 @@ mod open_on_monitor_tests {
 
     #[test]
     fn matches_monitor_path_and_hardware_id_token() {
-        let sam = r"\\?\DISPLAY#SAM727B#5&1301cea9&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
-        assert!(monitor_matches_rule_name("SAM727B", r"\\.\DISPLAY5", Some(sam), false));
-        assert!(monitor_matches_rule_name("sam727b", r"\\.\DISPLAY5", Some(sam), false));
-        assert!(monitor_matches_rule_name(sam, r"\\.\DISPLAY5", Some(sam), false));
-        assert!(!monitor_matches_rule_name("MSI3EA5", r"\\.\DISPLAY5", Some(sam), false));
+        let sam =
+            r"\\?\DISPLAY#SAM727B#5&1301cea9&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert!(monitor_matches_rule_name(
+            "SAM727B",
+            r"\\.\DISPLAY5",
+            Some(sam),
+            false
+        ));
+        assert!(monitor_matches_rule_name(
+            "sam727b",
+            r"\\.\DISPLAY5",
+            Some(sam),
+            false
+        ));
+        assert!(monitor_matches_rule_name(
+            sam,
+            r"\\.\DISPLAY5",
+            Some(sam),
+            false
+        ));
+        assert!(!monitor_matches_rule_name(
+            "MSI3EA5",
+            r"\\.\DISPLAY5",
+            Some(sam),
+            false
+        ));
         // Must not match the leading `\\?\DISPLAY` prefix segment.
-        assert!(!monitor_matches_rule_name(r"\\?\DISPLAY", r"\\.\DISPLAY5", Some(sam), false));
+        assert!(!monitor_matches_rule_name(
+            r"\\?\DISPLAY",
+            r"\\.\DISPLAY5",
+            Some(sam),
+            false
+        ));
     }
 }

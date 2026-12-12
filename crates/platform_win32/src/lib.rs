@@ -75,9 +75,9 @@ pub use enumeration::{
 };
 pub use event_hooks::{install_event_hooks, EventHookHandle, MoveStartCapture, WindowEvent};
 pub use focus::{
-    close_window, current_event_time_ms, get_foreground_window, ms_since_last_user_input,
-    raise_window_no_activate, restore_window_no_activate, set_foreground_window,
-    warp_cursor_to_window,
+    close_window, current_event_time_ms, get_foreground_window, minimize_window_no_activate,
+    ms_since_last_user_input, raise_window_no_activate, restore_window_no_activate,
+    set_foreground_window, warp_cursor_to_window,
 };
 pub use placement::apply_cloak_state;
 pub use placement::clear_suspected_oversize;
@@ -87,10 +87,10 @@ pub use placement::{
     forget_offscreen_placement, get_window_frame_insets, get_window_invisible_insets,
     get_window_style_bits, is_placement_cloaked, is_placement_parked, mark_ghost_cloaked,
     nudge_uncloaked_sticky_compositor_windows, offscreen_placement_matches,
-    park_window_for_placement, pending_async_position,
-    set_dwm_transitions_disabled, stop_placement_mover, unmark_ghost_cloaked,
-    visible_rect_to_frame_rect, wait_for_animation_positions, ApplyPlacementsResult,
-    HeightViolation, PlacementCache, PlacementLanding, WidthViolation,
+    park_window_for_placement, pending_async_position, set_dwm_transitions_disabled,
+    stop_placement_mover, unmark_ghost_cloaked, visible_rect_to_frame_rect,
+    wait_for_animation_positions, ApplyPlacementsResult, HeightViolation, PlacementCache,
+    PlacementLanding, WidthViolation,
 };
 pub use system::{
     are_animations_enabled, current_session_logon_epoch_seconds, get_system_highlight_color_bgr,

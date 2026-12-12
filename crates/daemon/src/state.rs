@@ -476,6 +476,8 @@ pub(crate) struct AppState {
     /// Cleared on consume, abort, or a newer transition start.
     pub(crate) pending_suppress_landing_focus_resync: bool,
     pub(crate) previous_focused_hwnd: Option<u64>,
+    /// Last window seen taking OS foreground, for `minimize_on_blur_ms` rules.
+    pub(crate) last_foreground_hwnd: Option<u64>,
     pub(crate) focus_follows_mouse_generation: u64,
     /// Suppresses delayed focus notifications for the exact window left by a
     /// successful workspace switch whose destination has no visible focus.
@@ -1143,6 +1145,7 @@ impl AppState {
             pending_sticky_refocus: None,
             pending_suppress_landing_focus_resync: false,
             previous_focused_hwnd: None,
+            last_foreground_hwnd: None,
             focus_follows_mouse_generation: 0,
             pending_workspace_switch_focus: None,
             pending_last_window_departure: None,

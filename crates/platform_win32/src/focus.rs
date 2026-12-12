@@ -9,7 +9,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, PostMessageW, SetCursorPos, SetForegroundWindow,
     SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WS_EX_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    WS_EX_TOPMOST,
 };
 
 /// The current OS foreground window as a `WindowId`, if any. This is
@@ -20,6 +21,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub fn get_foreground_window() -> Option<WindowId> {
     let hwnd = unsafe { GetForegroundWindow() };
     (!hwnd.0.is_null()).then_some(hwnd.0 as WindowId)
+}
+
+/// Minimize a window without activating it or changing the foreground window.
+pub fn minimize_window_no_activate(hwnd: WindowId) {
+    unsafe {
+        if let Ok(h) = crate::window_id_to_hwnd(hwnd) {
+            let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+        }
+    }
 }
 
 /// Current time in the same wrapping millisecond domain as WinEvent timestamps.

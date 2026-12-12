@@ -4465,7 +4465,10 @@ mod wrap_cycle_tests {
         const UNMANAGED_APP: u64 = 9999;
         state.injected_foreground_hwnd = Some(Some(UNMANAGED_APP));
 
-        assert_eq!(state.handle_command(IpcCommand::CycleWidth), IpcResponse::Ok);
+        assert_eq!(
+            state.handle_command(IpcCommand::CycleWidth),
+            IpcResponse::Ok
+        );
         assert_eq!(
             state.handle_command(IpcCommand::MaximizeColumn),
             IpcResponse::Ok
@@ -4496,11 +4499,17 @@ mod wrap_cycle_tests {
 
         // Navigation and workspace switching still work while unmanaged window is focused.
         assert_eq!(state.handle_command(IpcCommand::FocusLeft), IpcResponse::Ok);
-        assert_eq!(state.focused_workspace().unwrap().focused_window(), Some(100));
+        assert_eq!(
+            state.focused_workspace().unwrap().focused_window(),
+            Some(100)
+        );
 
         // Once a managed window holds OS foreground again, targeted commands run normally.
         state.injected_foreground_hwnd = Some(Some(100));
-        assert_eq!(state.handle_command(IpcCommand::CycleWidth), IpcResponse::Ok);
+        assert_eq!(
+            state.handle_command(IpcCommand::CycleWidth),
+            IpcResponse::Ok
+        );
         assert_ne!(state.focused_workspace().unwrap().columns()[0].width(), 500);
     }
 }
