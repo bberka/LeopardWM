@@ -2350,8 +2350,11 @@ fn handle_recorded_hotkey(hotkey_state: &mut HotkeyState, modifiers: Modifiers, 
     }
 }
 
-fn input_targets_focused_window(cmd: &IpcCommand) -> bool {
+fn input_targets_focused_window(state: &AppState, cmd: &IpcCommand) -> bool {
     use IpcCommand::*;
+    if matches!(cmd, NudgeLeft | NudgeRight) {
+        return state.focused_floating_window().is_some();
+    }
     matches!(
         cmd,
         MoveColumnLeft
@@ -2373,8 +2376,6 @@ fn input_targets_focused_window(cmd: &IpcCommand) -> bool {
             | MoveWindowToMonitorUp
             | MoveWindowToMonitorDown
             | Resize { .. }
-            | NudgeLeft
-            | NudgeRight
             | CloseWindow
             | ToggleFloating
             | Float
@@ -2402,10 +2403,7 @@ fn input_targets_focused_window(cmd: &IpcCommand) -> bool {
 }
 
 fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u64>) -> bool {
-    if !input_targets_focused_window(cmd)
-        || (matches!(cmd, IpcCommand::NudgeLeft | IpcCommand::NudgeRight)
-            && state.focused_floating_window().is_none())
-    {
+    if !input_targets_focused_window(state, cmd) {
         return true;
     }
     #[cfg(test)]

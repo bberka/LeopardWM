@@ -307,62 +307,6 @@ fn floating_policy(cmd: &IpcCommand) -> FloatingPolicy {
     }
 }
 
-/// Commands that mutate or close the focused managed window/column.
-/// Suppressed when an unmanaged window (e.g. an ignored app, unmanaged
-/// fullscreen app, dialog, or taskbar) currently holds OS foreground focus so
-/// they cannot accidentally close or modify the stale last-focused window.
-fn targets_focused_window(cmd: &IpcCommand) -> bool {
-    use IpcCommand::*;
-    matches!(
-        cmd,
-        CloseWindow
-            | ToggleFloating
-            | Float
-            | Tile
-            | ToggleSticky
-            | ToggleFullscreen
-            | MaximizeColumn
-            | Resize { .. }
-            | SetColumnWidth { .. }
-            | CycleWidth
-            | CycleWidthUp
-            | CycleWidthDown
-            | CycleHeight
-            | CycleHeightUp
-            | CycleHeightDown
-            | CenterColumn
-            | AlignColumnLeft
-            | AlignColumnRight
-            | EqualizeColumnWidths
-            | EqualizeColumnHeights
-            | ToggleTabbed
-            | MoveColumnLeft
-            | MoveColumnRight
-            | MoveColumnToStart
-            | MoveColumnToEnd
-            | MoveWindowLeft
-            | MoveWindowRight
-            | MoveWindowUp
-            | MoveWindowDown
-            | MoveWindowToRowUp
-            | MoveWindowToRowDown
-            | ConsumeFromLeft
-            | ConsumeFromRight
-            | ExpelToLeft
-            | ExpelToRight
-            | NudgeLeft
-            | NudgeRight
-            | MoveToWorkspace { .. }
-            | MoveToWorkspacePrev
-            | MoveToWorkspaceNext
-            | MoveWindowToMonitorLeft
-            | MoveWindowToMonitorRight
-            | MoveWindowToMonitorUp
-            | MoveWindowToMonitorDown
-            | ScratchpadStash
-    )
-}
-
 fn ipc_elevation_block_reason(block: ManageBlock) -> ElevationBlockReason {
     match block {
         ManageBlock::HigherIntegrity => ElevationBlockReason::HigherIntegrity,
@@ -702,7 +646,7 @@ impl AppState {
         }
     }
 
-    fn foreground_is_unmanaged(&self) -> bool {
+    fn foreground_is_unmanaged(&self, cmd: &IpcCommand) -> bool {
         #[cfg(test)]
         let fg = match self.injected_foreground_hwnd {
             Some(opt) => opt,
@@ -711,7 +655,19 @@ impl AppState {
         #[cfg(not(test))]
         let fg = leopardwm_platform_win32::get_foreground_window();
         match fg {
-            Some(hwnd) => self.find_window_workspace(hwnd).is_none(),
+            Some(hwnd) => {
+                // A detached tile temporarily has no workspace entry. Only
+                // workspace moves know how to restore it and validate the source.
+                let moving_preview = matches!(
+                    cmd,
+                    IpcCommand::MoveToWorkspace { .. }
+                        | IpcCommand::MoveToWorkspacePrev
+                        | IpcCommand::MoveToWorkspaceNext
+                ) && self
+                    .detached_float_preview()
+                    .is_some_and(|drag| drag.hwnd == hwnd);
+                self.find_window_workspace(hwnd).is_none() && !moving_preview
+            }
             None => self.previous_focused_hwnd.is_none(),
         }
     }
@@ -720,7 +676,7 @@ impl AppState {
     // unmanaged window (ignored app, unmanaged fullscreen app, popup, taskbar)
     // so they never act on the stale last-focused managed window behind it.
     fn apply_unmanaged_foreground_policy(&self, cmd: &IpcCommand) -> Option<IpcResponse> {
-        if targets_focused_window(cmd) && self.foreground_is_unmanaged() {
+        if crate::input_targets_focused_window(self, cmd) && self.foreground_is_unmanaged(cmd) {
             debug!(
                 "Ignoring {:?} while an unmanaged window has foreground focus",
                 cmd

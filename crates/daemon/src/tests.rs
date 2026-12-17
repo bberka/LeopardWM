@@ -19114,12 +19114,15 @@ async fn input_gesture_width_handoffs() {
 }
 
 #[tokio::test]
-async fn input_preserves_stable_targets_and_explicit_ipc() {
+async fn input_preserves_stable_targets_and_guards_ipc_against_unmanaged_foreground() {
     for source in [InputSource::Hotkey, InputSource::Gesture] {
         assert!(input_width_case(source, (Some(100), Some(100), Some(100)), false).await);
         assert!(input_width_case(source, (Some(300), Some(300), Some(300)), true).await);
     }
-    assert!(input_width_case(InputSource::Ipc, (None, Some(999), None), false).await);
+    // The fork's CLI shortcuts also go through IPC, so they must not
+    // resize a stale tiled target when an unmanaged app has foreground focus.
+    assert!(!input_width_case(InputSource::Ipc, (None, Some(999), None), false).await);
+    assert!(input_width_case(InputSource::Ipc, (None, Some(100), Some(100)), false).await);
 }
 
 #[derive(Clone, Copy)]
