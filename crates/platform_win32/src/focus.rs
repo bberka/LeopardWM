@@ -27,6 +27,7 @@ pub fn get_foreground_window() -> Option<WindowId> {
 pub fn minimize_window_no_activate(hwnd: WindowId) {
     unsafe {
         if let Ok(h) = crate::window_id_to_hwnd(hwnd) {
+            crate::window_ops::record_show_window("focus::minimize_no_activate", h);
             let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
         }
     }
