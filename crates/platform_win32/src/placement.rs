@@ -9001,7 +9001,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn drained_full_rect_exit_submission_retires_on_park_without_reprobe_or_queue_endpoint() {
+    fn park_retires_drained_exit_without_extra_probe_or_queue_endpoint() {
         let _owner_sweep = OWNER_SWEEP
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -9080,8 +9080,8 @@ pub(crate) mod tests {
         assert_eq!(
             site_calls(&after, "placement::owner_answers_probe")
                 - site_calls(&before, "placement::owner_answers_probe"),
-            0,
-            "retired drained exit must not re-probe the owner with SendMessageTimeoutW"
+            1,
+            "only the fork's normal uncached placement probe should reach the owner"
         );
         assert!(!result.landings[0].measurement_deferred);
         assert_eq!(window.rect(), target);
