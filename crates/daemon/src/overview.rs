@@ -415,10 +415,14 @@ impl AppState {
         Some((work_area, model))
     }
 
-    /// Capture snapshots of the active workspace's windows on the focused
-    /// monitor — or every monitor when `[overview] all_monitors = true` —
-    /// (the ones PrintWindow can grab meaningfully). No-op unless
-    /// `[overview] render = "snapshot"`.
+    pub(crate) fn request_overview_snapshot(&self, wid: u64) {
+        if let Some(&lifetime) = self.managed_lifetime_tokens.get(&wid) {
+            let _ = leopardwm_platform_win32::snapshot::snapshot_capture(wid, lifetime);
+        }
+    }
+
+    /// Request snapshots of active-workspace windows on the overview monitor(s).
+    /// No-op unless `[overview] render = "snapshot"`.
     pub(crate) fn capture_overview_snapshots(&self) {
         if self.config.overview.render != crate::config::OverviewRender::Snapshot {
             return;
@@ -435,7 +439,7 @@ impl AppState {
             };
             for wid in ws.all_window_ids() {
                 if !ws.is_minimized(wid) {
-                    let _ = leopardwm_platform_win32::snapshot::snapshot_capture(wid);
+                    self.request_overview_snapshot(wid);
                 }
             }
         }
@@ -703,9 +707,7 @@ impl AppState {
         // Aborting BEFORE the model build also clears `ghost_handles`, so
         // those windows get live preview cards instead of placeholders.
         self.abort_active_ghost_transition();
-        // Snapshot mode: the active workspace's windows are still on
-        // screen — refresh their snapshots so the overlay never shows a
-        // stale frame for them.
+        // Request a best-effort refresh while active windows are still on screen.
         self.capture_overview_snapshots();
         if self.config.overview.all_monitors {
             let entries = self.build_overview_models_for_all_monitors();
@@ -804,17 +806,16 @@ impl AppState {
     }
 
     fn activate_overview_window_inner(&mut self, wid: u64) {
-        // Resolve the target workspace BEFORE hiding so the close
-        // animation zooms toward the activated workspace's row.
-        let target = self.find_window_workspace(wid);
-        self.hide_overview_animated_for(
-            target.map(|(monitor, _)| monitor),
-            target.map(|(_, ws_idx)| ws_idx),
-        );
-        let Some((monitor, ws_idx)) = target else {
+        let Some((monitor, ws_idx)) = self.find_window_workspace(wid) else {
+            self.hide_overview_animated(None);
             tracing::debug!("Overview activate: window {} no longer managed", wid);
             return;
         };
+        let switching = ws_idx != self.active_workspace_idx(monitor);
+        if switching {
+            // The switch samples the outgoing foreground to remember floating focus.
+            self.hide_overview_animated_for(Some(monitor), Some(ws_idx));
+        }
         let viewport_width = self.viewport_width_for(monitor);
         let follows_focus = self.config.behavior.fullscreen_follows_focus;
         let workspace = &mut self.workspaces.get_mut(&monitor).unwrap()[ws_idx];
@@ -822,7 +823,6 @@ impl AppState {
         if !floating {
             let _ = workspace.focus_window(wid);
         }
-        let switching = ws_idx != self.active_workspace_idx(monitor);
         self.focused_monitor = monitor;
         if switching {
             if !floating {
@@ -854,7 +854,13 @@ impl AppState {
             if !floating && !revealed {
                 workspace.ensure_focused_visible_animated(viewport_width);
             }
-            if let Err(error) = self.apply_layout_before_focus_sync() {
+            let layout = self.apply_layout_before_focus_sync();
+            let completed = matches!(
+                layout,
+                Ok(crate::layout_apply::LayoutApplyOutcome::Completed)
+            );
+            self.close_overview_for_selection(ws_idx, wid, completed);
+            if let Err(error) = layout {
                 warn!("Overview layout application failed: {}", error);
                 return;
             }
@@ -866,6 +872,34 @@ impl AppState {
             self.previous_focused_hwnd = floating.then_some(wid);
             crate::ui_sync::restore_minimized_for_focus(wid);
             self.sync_foreground_window();
+        }
+    }
+
+    fn close_overview_for_selection(&mut self, ws_idx: usize, wid: u64, layout_completed: bool) {
+        let was_open = std::mem::take(&mut self.overview_open);
+        // Hiding the foreground overlay while the tile is still cloaked can
+        // reactivate the old window and send the scroll back to its column.
+        let bridge = self.focus_placeholder.as_ref().filter(|_| {
+            was_open
+                && layout_completed
+                && self.landing_will_sync_focus(self.pending_suppress_landing_focus_resync)
+                && self.focused_workspace().is_some_and(|ws| {
+                    ws.focused_visible_window() == Some(wid)
+                        && ws.is_animating_for_row(ws.focused_row())
+                })
+                && leopardwm_platform_win32::is_placement_cloaked(wid)
+        });
+        if let Some(placeholder) = bridge {
+            self.pending_sticky_refocus = None;
+            self.overview_focus_pending = true;
+            #[cfg(test)]
+            self.foreground_sync_targets
+                .push(Some(placeholder.window_id()));
+            if let Some(overlay) = &self.overview_overlay {
+                overlay.hide_for_reveal(self.focused_monitor, ws_idx, placeholder);
+            }
+        } else if let Some(overlay) = &self.overview_overlay {
+            overlay.hide_animated_for(Some(self.focused_monitor), Some(ws_idx));
         }
     }
 
@@ -2259,6 +2293,12 @@ mod tests {
             Some(101),
             "hide_overview must sync focus back to the workspace's focused window"
         );
+
+        state.toggle_overview();
+        state.foreground_sync_targets.clear();
+        state.activate_overview_window(0);
+        assert!(!state.overview_open);
+        assert_eq!(state.foreground_sync_targets, [Some(101)]);
     }
 
     #[test]
