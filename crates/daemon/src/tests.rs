@@ -38295,6 +38295,9 @@ fn test_two_window_post_animation_deferral_nudges_only_the_deferred_window() {
         failed: false,
         unreadable: false,
         measurement_deferred: deferred,
+        submitted_outer_rect: None,
+        used_frame_insets: None,
+        actual_visible_from_dwm: false,
     };
     state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
         // 1. Post-animation landing: one window lands, the other defers.
@@ -38366,6 +38369,9 @@ fn normal_apply_tracks_a_repair_discovered_by_the_worker_until_minimize() {
             failed: false,
             unreadable: false,
             measurement_deferred: true,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         }],
         false,
     );
@@ -38412,6 +38418,9 @@ fn test_switch_to_empty_workspace_abandons_old_compositor_repair() {
         failed: false,
         unreadable: false,
         measurement_deferred: true,
+        submitted_outer_rect: None,
+        used_frame_insets: None,
+        actual_visible_from_dwm: false,
     };
     state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
         TestApplyPlacementsStep {
@@ -38462,6 +38471,9 @@ fn test_deferred_post_animation_landing_preserves_compositor_nudge_until_finaliz
         failed: false,
         unreadable: false,
         measurement_deferred: true,
+        submitted_outer_rect: None,
+        used_frame_insets: None,
+        actual_visible_from_dwm: false,
     };
     let confirmed_landing = leopardwm_platform_win32::PlacementLanding {
         window_id: wid,
@@ -38472,6 +38484,9 @@ fn test_deferred_post_animation_landing_preserves_compositor_nudge_until_finaliz
         failed: false,
         unreadable: false,
         measurement_deferred: false,
+        submitted_outer_rect: None,
+        used_frame_insets: None,
+        actual_visible_from_dwm: false,
     };
 
     state.injected_apply_placements_behavior = Some(TestApplyPlacementsBehavior::Scripted(vec![
