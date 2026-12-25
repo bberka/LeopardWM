@@ -614,6 +614,9 @@ pub struct PlacementLanding {
     pub requested_visibility: Visibility,
     pub actual_visible_rect: Option<Rect>,
     pub actual_outer_rect: Option<Rect>,
+    pub actual_visible_from_dwm: bool,
+    pub submitted_outer_rect: Option<Rect>,
+    pub used_frame_insets: Option<(i32, i32, i32, i32)>,
     pub failed: bool,
     pub unreadable: bool,
     /// Left unmeasured on purpose because earlier async frames may still be
@@ -936,12 +939,13 @@ fn apply_placements_inner(
     {
         capture_pre_move_windows(&entries, &mut retry_state.pre_move_windows);
     }
-    let (applied, mut failed_window_ids) = position_entries_for_pending(
+    let (applied, mut failed_window_ids, submitted_window_ids) = position_entries_for_pending(
         &entries,
         cache.is_none() && post_animation_landing,
         &async_deferrals,
         &mut retry_state.queued_endpoints,
         &frame_generations,
+        async_flag == SET_WINDOW_POS_FLAGS(0),
     );
     if let Ok(mut records) = OFFSCREEN_PLACEMENTS.lock() {
         for entry in &entries {
@@ -1112,12 +1116,44 @@ fn apply_placements_inner(
         );
     }
 
+    let submitted_outer_rects = if async_flag == SET_WINDOW_POS_FLAGS(0) {
+        entries
+            .iter()
+            .filter(|entry| entry.visibility == Visibility::Visible)
+            .map(|entry| {
+                (
+                    entry.window_id,
+                    Rect::new(entry.x, entry.y, entry.w, entry.h),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let submitted_geometry: HashMap<_, _> = if async_flag == SET_WINDOW_POS_FLAGS(0) {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.visibility == Visibility::Visible
+                    && submitted_window_ids.contains(&entry.window_id)
+            })
+            .map(|entry| {
+                (
+                    entry.window_id,
+                    (Rect::new(entry.x, entry.y, entry.w, entry.h), entry.insets),
+                )
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let landings = if async_flag == SET_WINDOW_POS_FLAGS(0) {
         let mut queued_recoveries = lock_queued_recoveries();
         let submissions = queued_recoveries.get_or_insert_with(HashMap::new);
         collect_placement_landings_with_recoveries(
             placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &submitted_geometry,
                 window_ids: &failed_window_ids,
                 recovery_window_ids: &failed_recovery_window_ids,
             },
@@ -1130,12 +1166,7 @@ fn apply_placements_inner(
                     unsafe { GetWindowRect(hwnd, &mut rect).ok() }.map(|_| (rect.left, rect.top))
                 })
             },
-            |window_id| {
-                (
-                    crate::get_window_visible_rect(window_id),
-                    crate::get_window_chrome_rect(window_id),
-                )
-            },
+            landing_readback,
         )
     } else {
         Vec::new()
@@ -1155,20 +1186,6 @@ fn apply_placements_inner(
         offscreen_count,
     );
 
-    let submitted_outer_rects = if async_flag == SET_WINDOW_POS_FLAGS(0) {
-        entries
-            .iter()
-            .filter(|entry| entry.visibility == Visibility::Visible)
-            .map(|entry| {
-                (
-                    entry.window_id,
-                    Rect::new(entry.x, entry.y, entry.w, entry.h),
-                )
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
     Ok(ApplyPlacementsResult {
         width_violations: detection.width_violations,
         height_violations: detection.height_violations,
@@ -1178,20 +1195,40 @@ fn apply_placements_inner(
     })
 }
 
+#[derive(Default)]
+struct LandingReadback {
+    actual_visible_rect: Option<Rect>,
+    actual_outer_rect: Option<Rect>,
+    actual_visible_from_dwm: bool,
+}
+
+fn landing_readback(window_id: WindowId) -> LandingReadback {
+    let visible = crate::window_query::get_window_visible_rect_with_source(window_id);
+    let actual_outer_rect = crate::window_query::get_window_chrome_rect(window_id);
+    LandingReadback {
+        actual_visible_rect: visible.map(|(rect, _)| rect),
+        actual_outer_rect,
+        actual_visible_from_dwm: visible.is_some_and(|(_, from_dwm)| from_dwm),
+    }
+}
+
 #[derive(Clone, Copy)]
-struct LandingFailures<'a> {
+struct LandingAttempt<'a> {
+    submitted_geometry: &'a SubmittedGeometry,
     window_ids: &'a HashSet<u64>,
     recovery_window_ids: &'a HashSet<WindowId>,
 }
 
+type SubmittedGeometry = HashMap<WindowId, (Rect, (i32, i32, i32, i32))>;
+
 fn collect_placement_landings_with_recoveries(
     placements: &[WindowPlacement],
-    failures: LandingFailures<'_>,
+    failures: LandingAttempt<'_>,
     pending_window_ids: &HashSet<WindowId>,
     unmeasured_window_ids: &HashSet<WindowId>,
     recoveries: &mut HashMap<WindowId, AsyncPositionSubmission>,
     mut current_position: impl FnMut(WindowId) -> Option<(i32, i32)>,
-    mut measure: impl FnMut(WindowId) -> (Option<Rect>, Option<Rect>),
+    mut measure: impl FnMut(WindowId) -> LandingReadback,
 ) -> Vec<PlacementLanding> {
     let now = std::time::Instant::now();
     let mut unmeasured_window_ids = unmeasured_window_ids.clone();
@@ -1215,8 +1252,12 @@ fn collect_placement_landings_with_recoveries(
         .map(|placement| {
             let queued_recovery = unmeasured_window_ids.contains(&placement.window_id);
             let unmeasured = pending_window_ids.contains(&placement.window_id) || queued_recovery;
-            let (actual_visible_rect, actual_outer_rect) = if unmeasured {
-                (None, None)
+            let LandingReadback {
+                actual_visible_rect,
+                actual_outer_rect,
+                actual_visible_from_dwm,
+            } = if unmeasured {
+                LandingReadback::default()
             } else {
                 measure(placement.window_id)
             };
@@ -1231,6 +1272,15 @@ fn collect_placement_landings_with_recoveries(
                 measurement_deferred: unmeasured,
                 actual_visible_rect,
                 actual_outer_rect,
+                actual_visible_from_dwm,
+                submitted_outer_rect: failures
+                    .submitted_geometry
+                    .get(&placement.window_id)
+                    .map(|(rect, _)| *rect),
+                used_frame_insets: failures
+                    .submitted_geometry
+                    .get(&placement.window_id)
+                    .map(|(_, insets)| *insets),
             }
         })
         .collect()
@@ -2206,13 +2256,15 @@ fn position_entries(entries: &[DeferEntry], post_animation_landing: bool) -> (u3
             .all(|entry| !entry.flags.contains(SWP_ASYNCWINDOWPOS)),
     );
     let mut queued_endpoints = HashMap::new();
-    position_entries_for_pending(
+    let (applied, failures, _) = position_entries_for_pending(
         entries,
         post_animation_landing,
         &pending,
         &mut queued_endpoints,
         &mover::generations(),
-    )
+        true,
+    );
+    (applied, failures)
 }
 
 fn position_entries_for_pending(
@@ -2221,13 +2273,15 @@ fn position_entries_for_pending(
     pending: &AsyncPositionDeferrals,
     queued_endpoints: &mut HashMap<WindowId, (i32, i32, i32, i32)>,
     frame_generations: &HashMap<WindowId, u64>,
-) -> (u32, HashSet<u64>) {
+    track_submissions: bool,
+) -> (u32, HashSet<u64>, HashSet<WindowId>) {
     position_entries_with_pending(
         entries,
         post_animation_landing,
         pending,
         queued_endpoints,
         frame_generations,
+        track_submissions,
         |entry| unsafe {
             let flags = (if entry.frame_refresh.is_some() {
                 entry.flags
@@ -2257,31 +2311,36 @@ where
     P: FnOnce(&[DeferEntry]) -> HashSet<u64>,
 {
     let mut queued_endpoints = HashMap::new();
-    position_entries_with_pending(
+    let (applied, failures, _) = position_entries_with_pending(
         entries,
         post_animation_landing,
         &AsyncPositionDeferrals::default(),
         &mut queued_endpoints,
         &mover::generations(),
+        true,
         queue_endpoint,
         position_batch,
-    )
+    );
+    (applied, failures)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn position_entries_with_pending<Q, P>(
     entries: &[DeferEntry],
     post_animation_landing: bool,
     deferrals: &AsyncPositionDeferrals,
     queued_endpoints: &mut HashMap<WindowId, (i32, i32, i32, i32)>,
     frame_generations: &HashMap<WindowId, u64>,
+    track_submissions: bool,
     mut queue_endpoint: Q,
     position_batch: P,
-) -> (u32, HashSet<u64>)
+) -> (u32, HashSet<u64>, HashSet<WindowId>)
 where
     Q: FnMut(&DeferEntry) -> windows::core::Result<()>,
     P: FnOnce(&[DeferEntry]) -> HashSet<u64>,
 {
     let mut failures = HashSet::new();
+    let mut submitted_window_ids = HashSet::new();
     for entry in entries {
         if mover::is_marked(entry.window_id) {
             if entry.flags.contains(SWP_ASYNCWINDOWPOS) {
@@ -2303,6 +2362,9 @@ where
             tracing::warn!(window_id = entry.window_id, %error, "Could not queue animation endpoint");
             failures.insert(entry.window_id);
         } else {
+            if track_submissions {
+                submitted_window_ids.insert(entry.window_id);
+            }
             queued_endpoints.insert(entry.window_id, endpoint_target);
             record_async_position(entry, origin);
         }
@@ -2333,6 +2395,9 @@ where
             note_synchronous_move(entry.window_id);
         }
     }
+    if track_submissions {
+        submitted_window_ids.extend(synchronous_entries.iter().map(|entry| entry.window_id));
+    }
     let batch_failures = position_batch(&synchronous_entries);
     for (entry, origin) in synchronous_entries.iter().zip(origins) {
         if batch_failures.contains(&entry.window_id) {
@@ -2346,7 +2411,11 @@ where
         }
     }
     failures.extend(batch_failures);
-    ((entries.len() - failures.len()) as u32, failures)
+    (
+        (entries.len() - failures.len()) as u32,
+        failures,
+        submitted_window_ids,
+    )
 }
 
 #[derive(Default)]
@@ -4174,6 +4243,102 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn uncloak_all_managed_preserves_app_border_color() {
+        use windows::core::w;
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+        };
+
+        let _owner_sweep = OWNER_SWEEP.read().unwrap_or_else(|e| e.into_inner());
+        let _serialize = lock_cloak_set_tests();
+        struct OwnedWindow(HWND);
+        impl Drop for OwnedWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let owned = OwnedWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("LeopardWM border color recovery test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create recovery window")
+        });
+        let color = 0x0012_3456u32;
+        let unsupported = |error: &windows::core::Error| {
+            matches!(error.code().0 as u32, 0x8007_0057 | 0x8000_4001)
+        };
+        let set_result = unsafe {
+            DwmSetWindowAttribute(
+                owned.0,
+                DWMWA_BORDER_COLOR,
+                &color as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if let Err(error) = &set_result {
+            assert!(unsupported(error), "set app border color: {error}");
+        }
+        let mut actual = 0u32;
+        let read_color = |actual: &mut u32| unsafe {
+            DwmGetWindowAttribute(
+                owned.0,
+                DWMWA_BORDER_COLOR,
+                actual as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        let can_read_color = if set_result.is_ok() {
+            match read_color(&mut actual) {
+                Ok(()) => {
+                    assert_eq!(actual, color);
+                    true
+                }
+                Err(error) => {
+                    assert!(unsupported(&error), "read app border color: {error}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let _recording = crate::window_ops::isolate_current_thread();
+        let ids = [owned.0 .0 as WindowId];
+        for restore in [false, true] {
+            if restore {
+                crate::visibility::restore_windows_moved_offscreen_and_uncloak(&ids)
+                    .expect("restore offscreen windows and uncloak");
+            } else {
+                crate::visibility::uncloak_all_managed_windows(&ids);
+            }
+            if can_read_color {
+                read_color(&mut actual).expect("read app border color after recovery");
+                assert_eq!(actual, color, "recovery changed the app border color");
+            } else {
+                let snapshot = crate::window_ops::snapshot();
+                assert!(
+                    snapshot.sites.iter().all(|site| site.foreign
+                        || site.api != "DwmSetWindowAttribute"
+                        || site.counters.style == 0),
+                    "recovery wrote a non-cloak DWM attribute: {:?}",
+                    snapshot.sites
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sticky_compositor_nudge_includes_explorer_and_existing_classes_only() {
         for class in [
             "CabinetWClass",
@@ -4250,6 +4415,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn landing_carries_only_its_attempts_submitted_geometry() {
+        let placements: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|window_id| WindowPlacement {
+                window_id,
+                rect: Rect::new(0, 0, 100, 100),
+                visibility: Visibility::Visible,
+                column_index: 0,
+                row_index: 0,
+            })
+            .collect();
+        let first = (Rect::new(-8, 0, 116, 108), (8, 0, 8, 8));
+        let retry = (Rect::new(-4, -2, 108, 106), (4, 2, 4, 4));
+        for geometry in [first, retry] {
+            let landings = collect_placement_landings_with_recoveries(
+                &placements,
+                LandingAttempt {
+                    submitted_geometry: &HashMap::from([(1, geometry)]),
+                    window_ids: &HashSet::new(),
+                    recovery_window_ids: &HashSet::new(),
+                },
+                &HashSet::new(),
+                &HashSet::new(),
+                &mut HashMap::new(),
+                |_| None,
+                |_| LandingReadback::default(),
+            );
+            assert_eq!(landings[0].submitted_outer_rect, Some(geometry.0));
+            assert_eq!(landings[0].used_frame_insets, Some(geometry.1));
+            assert_eq!(landings[1].submitted_outer_rect, None);
+            assert_eq!(landings[1].used_frame_insets, None);
+        }
+    }
+
+    #[test]
     fn queued_recovery_remains_unmeasured_until_drained_or_expired() {
         use std::time::{Duration, Instant};
 
@@ -4283,7 +4483,8 @@ pub(crate) mod tests {
 
         let landings = collect_placement_landings_with_recoveries(
             &placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &HashMap::new(),
                 window_ids: &HashSet::from([window_id]),
                 recovery_window_ids: &HashSet::new(),
             },
@@ -4291,7 +4492,11 @@ pub(crate) mod tests {
             &HashSet::new(),
             &mut submissions,
             |_| Some((100, 100)),
-            |_| (Some(measured), Some(measured)),
+            |_| LandingReadback {
+                actual_visible_rect: Some(measured),
+                actual_outer_rect: Some(measured),
+                ..Default::default()
+            },
         );
         assert!(landings[0].unreadable);
         assert!(landings[0].measurement_deferred);
@@ -4302,7 +4507,8 @@ pub(crate) mod tests {
 
         let landings = collect_placement_landings_with_recoveries(
             &placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &HashMap::new(),
                 window_ids: &HashSet::new(),
                 recovery_window_ids: &HashSet::new(),
             },
@@ -4310,13 +4516,18 @@ pub(crate) mod tests {
             &HashSet::new(),
             &mut submissions,
             |_| Some(destination),
-            |_| (Some(measured), Some(measured)),
+            |_| LandingReadback {
+                actual_visible_rect: Some(measured),
+                actual_outer_rect: Some(measured),
+                actual_visible_from_dwm: true,
+            },
         );
         assert!(!submissions.contains_key(&window_id));
         assert!(!landings[0].unreadable);
         assert!(!landings[0].measurement_deferred);
         assert_eq!(landings[0].actual_visible_rect, Some(measured));
         assert_eq!(landings[0].actual_outer_rect, Some(measured));
+        assert!(landings[0].actual_visible_from_dwm);
 
         submissions.insert(
             window_id,
@@ -4333,7 +4544,8 @@ pub(crate) mod tests {
         );
         let landings = collect_placement_landings_with_recoveries(
             &placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &HashMap::new(),
                 window_ids: &HashSet::new(),
                 recovery_window_ids: &HashSet::new(),
             },
@@ -4341,7 +4553,11 @@ pub(crate) mod tests {
             &HashSet::new(),
             &mut submissions,
             |_| Some((100, 100)),
-            |_| (Some(measured), Some(measured)),
+            |_| LandingReadback {
+                actual_visible_rect: Some(measured),
+                actual_outer_rect: Some(measured),
+                ..Default::default()
+            },
         );
         assert!(!submissions.contains_key(&window_id));
         assert!(!landings[0].unreadable);
@@ -4370,7 +4586,8 @@ pub(crate) mod tests {
         }];
         let landings = collect_placement_landings_with_recoveries(
             &placements,
-            LandingFailures {
+            LandingAttempt {
+                submitted_geometry: &HashMap::new(),
                 window_ids: &failed_window_ids,
                 recovery_window_ids: &failed_recovery_window_ids,
             },
@@ -6488,12 +6705,13 @@ pub(crate) mod tests {
                 flags: SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                 ..fresh_inset_entry(window.id, 0)
             };
-            let (applied, failures) = position_entries_with_pending(
+            let (applied, failures, _) = position_entries_with_pending(
                 std::slice::from_ref(&entry),
                 true,
                 &AsyncPositionDeferrals::default(),
                 &mut HashMap::new(),
                 &HashMap::new(),
+                true,
                 |_| Ok(()),
                 |entries| {
                     assert_eq!(entries.len(), 1);
@@ -6630,12 +6848,13 @@ pub(crate) mod tests {
                 },
                 ..Default::default()
             };
-            let (_, failures) = position_entries_with_pending(
+            let (_, failures, _) = position_entries_with_pending(
                 std::slice::from_ref(&entry),
                 false,
                 &deferrals,
                 &mut HashMap::new(),
                 &HashMap::new(),
+                true,
                 |entry| {
                     assert!(endpoint);
                     apply_then_move(entry);
@@ -7022,16 +7241,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn landing_submissions_exclude_synchronous_mover_marked_entries() {
+        let _owner_sweep = OWNER_SWEEP.read().unwrap();
+        let marked = u64::MAX - 101;
+        let normal = u64::MAX - 102;
+        mover::mark(marked);
+        let entries = [fresh_inset_entry(marked, 0), fresh_inset_entry(normal, 0)];
+        let (_, _, submitted) = position_entries_with_pending(
+            &entries,
+            false,
+            &AsyncPositionDeferrals::default(),
+            &mut HashMap::new(),
+            &mover::generations(),
+            true,
+            |_| panic!("ordinary positioning must not queue an endpoint"),
+            |_| HashSet::new(),
+        );
+        assert_eq!(submitted, HashSet::from([normal]));
+        let (_, _, untracked) = position_entries_with_pending(
+            &entries,
+            false,
+            &AsyncPositionDeferrals::default(),
+            &mut HashMap::new(),
+            &mover::generations(),
+            false,
+            |_| panic!("ordinary positioning must not queue an endpoint"),
+            |_| HashSet::new(),
+        );
+        assert!(untracked.is_empty());
+        assert_eq!(untracked.capacity(), 0);
+        let deferrals = AsyncPositionDeferrals {
+            pending: HashSet::from([normal]),
+            ..Default::default()
+        };
+        for (track, expected) in [(true, HashSet::from([normal])), (false, HashSet::new())] {
+            let (_, _, submitted) = position_entries_with_pending(
+                &entries,
+                false,
+                &deferrals,
+                &mut HashMap::new(),
+                &mover::generations(),
+                track,
+                |_| Ok(()),
+                |_| HashSet::new(),
+            );
+            assert_eq!(submitted, expected);
+            if !track {
+                assert_eq!(submitted.capacity(), 0);
+            }
+        }
+        clear_async_position(normal);
+        mover::forget(marked);
+    }
+
+    #[test]
     fn ordered_retry_skips_queued_endpoints_and_retries_failures() {
         let entries = [fresh_inset_entry(10, 0), fresh_inset_entry(20, 0)];
         let mut queued_endpoints = HashMap::new();
         let mut queued = Vec::new();
-        let (applied, failed) = position_entries_with_pending(
+        let (applied, failed, _) = position_entries_with_pending(
             &entries,
             true,
             &AsyncPositionDeferrals::default(),
             &mut queued_endpoints,
             &mover::generations(),
+            true,
             |entry| {
                 queued.push(entry.window_id);
                 if entry.window_id == 10 {
@@ -7048,12 +7322,13 @@ pub(crate) mod tests {
         assert_eq!(applied, 1);
         assert_eq!(failed, HashSet::from([10]));
 
-        let (applied, failed) = position_entries_with_pending(
+        let (applied, failed, _) = position_entries_with_pending(
             &entries,
             true,
             &AsyncPositionDeferrals::default(),
             &mut queued_endpoints,
             &mover::generations(),
+            true,
             |entry| {
                 queued.push(entry.window_id);
                 Ok(())
@@ -7067,12 +7342,13 @@ pub(crate) mod tests {
         let mut changed_entry = entries[1].clone();
         changed_entry.x += 1;
         let changed_entries = [changed_entry];
-        let (applied, failed) = position_entries_with_pending(
+        let (applied, failed, _) = position_entries_with_pending(
             &changed_entries,
             true,
             &AsyncPositionDeferrals::default(),
             &mut queued_endpoints,
             &mover::generations(),
+            true,
             |entry| {
                 queued.push(entry.window_id);
                 Ok(())
@@ -8462,7 +8738,23 @@ pub(crate) mod tests {
         );
         let visible = offscreen_placement(window.id, requested, Visibility::Visible);
         seed_global_insets(window.id, (0, 0, 0, 0));
-        apply_placements(std::slice::from_ref(&visible), &config, None, false).unwrap();
+        let result =
+            apply_placements(std::slice::from_ref(&visible), &config, None, false).unwrap();
+        let landing = result
+            .landings
+            .iter()
+            .find(|landing| landing.window_id == window.id)
+            .expect("visible fixture must have a landing");
+        assert_eq!(landing.used_frame_insets, Some(real_insets));
+        assert_eq!(
+            landing.submitted_outer_rect,
+            Some(Rect::new(
+                requested.x - real_insets.0,
+                requested.y - real_insets.1,
+                requested.width + real_insets.0 + real_insets.2,
+                requested.height + real_insets.1 + real_insets.3,
+            )),
+        );
 
         let actual = crate::get_window_visible_rect(window.id)
             .expect("visible fixture must expose DWM frame bounds");
@@ -8802,6 +9094,9 @@ pub(crate) mod tests {
             failed: false,
             unreadable: false,
             measurement_deferred: false,
+            submitted_outer_rect: None,
+            used_frame_insets: None,
+            actual_visible_from_dwm: false,
         };
         let submitted_outer_rects = HashMap::from([(0, submitted)]);
         let mut cache = PlacementCache::new();

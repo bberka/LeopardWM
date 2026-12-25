@@ -142,16 +142,20 @@ pub(crate) fn overview_direction(command: &leopardwm_ipc::IpcCommand) -> Option<
 }
 
 impl AppState {
+    /// A move whose key binding a reload has since replaced (`binding_current`
+    /// false) transfers nothing but still completes, so the overlay stops
+    /// waiting on it and replays the keys it deferred behind the move.
     pub(crate) fn move_overview_window(
         &mut self,
         wid: u64,
         forward: bool,
         generation: u32,
+        binding_current: bool,
     ) -> leopardwm_ipc::IpcResponse {
         if !leopardwm_platform_win32::overview::is_input_session_current(generation) {
             return leopardwm_ipc::IpcResponse::Ok;
         }
-        let response = self.transfer_overview_window(wid, forward);
+        let response = self.transfer_overview_window(wid, forward, binding_current);
         if self.overview_open
             && leopardwm_platform_win32::overview::is_input_session_current(generation)
         {
@@ -181,10 +185,15 @@ impl AppState {
         response
     }
 
-    fn transfer_overview_window(&mut self, wid: u64, forward: bool) -> leopardwm_ipc::IpcResponse {
+    fn transfer_overview_window(
+        &mut self,
+        wid: u64,
+        forward: bool,
+        binding_current: bool,
+    ) -> leopardwm_ipc::IpcResponse {
         use leopardwm_ipc::IpcResponse;
 
-        if !self.overview_open || self.sticky_windows.contains(&wid) {
+        if !binding_current || !self.overview_open || self.sticky_windows.contains(&wid) {
             return IpcResponse::Ok;
         }
         let Some((monitor, source)) = self.find_window_workspace(wid) else {
@@ -1200,7 +1209,7 @@ mod tests {
             state.overview_open = true;
             state.previous_focused_hwnd = Some(201);
             assert!(matches!(
-                state.move_overview_window(wid, true, 1),
+                state.move_overview_window(wid, true, 1, true),
                 leopardwm_ipc::IpcResponse::Ok
             ));
             assert_eq!(state.find_window_workspace(201), Some((1, 0)));
@@ -1214,7 +1223,7 @@ mod tests {
         let mut empty = test_state();
         empty.overview_open = true;
         assert!(matches!(
-            empty.move_overview_window(999, true, 1),
+            empty.move_overview_window(999, true, 1, true),
             leopardwm_ipc::IpcResponse::Ok
         ));
         assert!(
@@ -1239,7 +1248,7 @@ mod tests {
         }
         state.overview_open = true;
         assert!(matches!(
-            state.transfer_overview_window(201, true),
+            state.transfer_overview_window(201, true, true),
             leopardwm_ipc::IpcResponse::Ok
         ));
         assert!(state.layout_transition.is_none());
@@ -1293,7 +1302,7 @@ mod tests {
                 state.previous_focused_hwnd = Some(101);
                 assert!(
                     matches!(
-                        state.transfer_overview_window(201, forward),
+                        state.transfer_overview_window(201, forward, true),
                         leopardwm_ipc::IpcResponse::Ok
                     ),
                     "{mode}"
@@ -1401,7 +1410,7 @@ mod tests {
         state.apply_layout().unwrap();
         assert!(state.last_placed_layout_rects.contains_key(&201));
         assert!(matches!(
-            state.transfer_overview_window(201, true),
+            state.transfer_overview_window(201, true, true),
             leopardwm_ipc::IpcResponse::Ok
         ));
         state.tick_animations(1000);
@@ -1419,7 +1428,7 @@ mod tests {
 
     #[test]
     fn overview_selected_window_transfer_noops_for_ineligible_or_stale_actions() {
-        for reason in ["first", "last", "closed", "sticky", "dismissed"] {
+        for reason in ["first", "last", "closed", "sticky", "dismissed", "rebound"] {
             let mut state = test_state();
             let source = if reason == "last" { 8 } else { 0 };
             add_windows(&mut state, source, &[201, 101]);
@@ -1438,7 +1447,7 @@ mod tests {
                 .map(Workspace::all_window_ids)
                 .collect();
             assert!(matches!(
-                state.transfer_overview_window(201, reason != "first"),
+                state.transfer_overview_window(201, reason != "first", reason != "rebound"),
                 leopardwm_ipc::IpcResponse::Ok
             ));
             assert_eq!(
@@ -2352,6 +2361,9 @@ mod tests {
                             failed: false,
                             unreadable: false,
                             measurement_deferred: false,
+                            submitted_outer_rect: None,
+                            used_frame_insets: None,
+                            actual_visible_from_dwm: false,
                         }],
                     },
                 },

@@ -8,6 +8,11 @@ use leopardwm_core_layout::{workspace::state::default_floating_size, Rect, Visib
 use leopardwm_platform_win32::{find_monitor_for_rect, is_shift_key_pressed, MonitorId};
 use tracing::{debug, info, warn};
 
+pub(crate) fn drag_cursor_position(rect: &Rect) -> (i32, i32) {
+    leopardwm_platform_win32::get_cursor_pos()
+        .unwrap_or_else(|| (rect.x + rect.width / 2, rect.y + rect.height / 2))
+}
+
 #[derive(Debug)]
 pub(crate) struct ReplacedDragSource;
 
@@ -255,9 +260,12 @@ impl AppState {
     pub(crate) fn toggle_drag_drop(&mut self, hwnd: u64) {
         let Some(drag) = self
             .drag_state
-            .as_ref()
+            .as_mut()
             .filter(|drag| drag.hwnd == hwnd)
-            .cloned()
+            .map(|drag| {
+                drag.reorder_highlight_active = false;
+                drag.clone()
+            })
         else {
             return;
         };
@@ -688,6 +696,28 @@ impl AppState {
         }
     }
 
+    pub(crate) fn merge_target_row_for_cursor(
+        &self,
+        workspace: &Workspace,
+        viewport: Rect,
+        monitor: MonitorId,
+        workspace_idx: usize,
+        cursor: (i32, i32),
+    ) -> (
+        usize,
+        Option<leopardwm_platform_win32::tab_strip::TabStripHit>,
+    ) {
+        let strip_hit = self
+            .tab_strip_overlays
+            .values()
+            .find_map(|s| s.hit_test_screen(cursor.0, cursor.1))
+            .filter(|hit| hit.monitor == monitor && hit.workspace_idx == workspace_idx);
+        let row = strip_hit
+            .map(|hit| hit.row_idx)
+            .unwrap_or_else(|| target_row_for_cursor(workspace, viewport, cursor.1));
+        (row, strip_hit)
+    }
+
     pub(crate) fn update_drag_hint_at(
         &mut self,
         hwnd: u64,
@@ -698,15 +728,20 @@ impl AppState {
     ) {
         // Read drag state fields.
         let (current_col, source_monitor, source_ws_idx) = match self.drag_state {
-            Some(ref d) => (
-                d.current_column_index,
-                d.source_monitor,
-                d.source_workspace_idx,
-            ),
+            Some(ref mut d) => {
+                d.reorder_highlight_active = false;
+                (
+                    d.current_column_index,
+                    d.source_monitor,
+                    d.source_workspace_idx,
+                )
+            }
             None => return,
         };
 
-        if self.config.behavior.plain_drag_action.reorders(shift_held) {
+        let reorders = self.config.behavior.plain_drag_action.reorders(shift_held);
+        self.drag_state.as_mut().unwrap().preview_reorders = Some(reorders);
+        if reorders {
             self.update_shift_drag_hint_at(
                 hwnd,
                 cursor_x,
@@ -743,14 +778,13 @@ impl AppState {
             // `compute_target_column_index`. Tab-index within the strip is
             // intentionally ignored — see the slot computation below for
             // the "always append" rationale.
-            let strip_hit = self
-                .tab_strip_overlays
-                .values()
-                .find_map(|s| s.hit_test_screen(cursor_x, cursor_y))
-                .filter(|hit| hit.monitor == target_monitor_id && hit.workspace_idx == ws_idx);
-            let target_row = strip_hit
-                .map(|hit| hit.row_idx)
-                .unwrap_or_else(|| target_row_for_cursor(workspace, viewport, cursor_y));
+            let (target_row, strip_hit) = self.merge_target_row_for_cursor(
+                workspace,
+                viewport,
+                target_monitor_id,
+                ws_idx,
+                (cursor_x, cursor_y),
+            );
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, viewport, target_row);
             let (live_target_col, is_new_column) = match strip_hit {
@@ -1072,7 +1106,7 @@ impl AppState {
             return;
         }
         let viewport = self.layout_viewport(source_monitor);
-        let (target_idx, current_rect) = {
+        let target_idx = {
             let Some(workspace) = self
                 .workspaces
                 .get(&source_monitor)
@@ -1082,10 +1116,7 @@ impl AppState {
             };
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, viewport, source_row);
-            (
-                compute_target_column_index(&column_bounds, cursor_x),
-                compute_column_rect(workspace, viewport, source_row, current_col),
-            )
+            compute_target_column_index(&column_bounds, cursor_x)
         };
         let Some(target_idx) = target_idx else {
             // Cursor is in the gap between columns — keep current position.
@@ -1096,7 +1127,15 @@ impl AppState {
                     warn!("Failed to restore layout before reorder drag: {}", e);
                 }
             }
-            if let Some(rect) = current_rect {
+            if let Some(rect) = self.compute_live_reorder_column_rect(
+                source_monitor,
+                source_ws_idx,
+                source_row,
+                current_col,
+            ) {
+                if let Some(ref mut drag) = self.drag_state {
+                    drag.reorder_highlight_active = true;
+                }
                 self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
             }
             return;
@@ -1132,7 +1171,7 @@ impl AppState {
                     drag.current_column_index = target_idx;
                 }
                 self.last_drag_reorder_x = Some((drag_hwnd, cursor_x));
-                self.start_layout_transition(snapshot);
+                self.start_layout_transition_without_ghosts(snapshot);
                 if let Err(e) = self.apply_layout() {
                     warn!("Failed to apply layout during live drag reorder: {}", e);
                 }
@@ -1150,19 +1189,60 @@ impl AppState {
         }
 
         // Show ghost at the dragged column's new position.
-        let workspace = match self
-            .workspaces
-            .get(&source_monitor)
-            .and_then(|v| v.get(source_ws_idx))
-        {
-            Some(ws) => ws,
-            None => return,
-        };
         let new_col_idx = match self.drag_state {
             Some(ref d) => d.current_column_index,
             None => return,
         };
-        if let Some(rect) = compute_column_rect(workspace, viewport, source_row, new_col_idx) {
+        if let Some(rect) = self.compute_live_reorder_column_rect(
+            source_monitor,
+            source_ws_idx,
+            source_row,
+            new_col_idx,
+        ) {
+            if let Some(ref mut drag) = self.drag_state {
+                drag.reorder_highlight_active = true;
+            }
+            self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
+        }
+    }
+
+    fn compute_live_reorder_column_rect(
+        &self,
+        monitor_id: MonitorId,
+        workspace_idx: usize,
+        row_index: usize,
+        column_index: usize,
+    ) -> Option<Rect> {
+        if !self.monitors.contains_key(&monitor_id)
+            || workspace_idx != self.active_workspace_idx(monitor_id)
+        {
+            return None;
+        }
+        let viewport = self.layout_viewport(monitor_id);
+        let workspace = self.workspaces.get(&monitor_id)?.get(workspace_idx)?;
+        let mut placements = workspace.compute_placements_animated(viewport);
+        if let Some(ref transition) = self.layout_transition {
+            Self::interpolate_existing_placements(transition, &mut placements);
+        }
+        column_rect_from_placements(&placements, row_index, column_index)
+    }
+
+    pub(crate) fn refresh_live_reorder_drag_hint(&mut self) {
+        if self.paused {
+            return;
+        }
+        let Some(ref drag) = self.drag_state else {
+            return;
+        };
+        if !drag.is_tiled || drag.drop_toggled || !drag.reorder_highlight_active {
+            return;
+        }
+        if let Some(rect) = self.compute_live_reorder_column_rect(
+            drag.source_monitor,
+            drag.source_workspace_idx,
+            drag.source_row,
+            drag.current_column_index,
+        ) {
             self.pending_drag_hint = Some(DragHintAction::ShowGhost { rect });
         }
     }
@@ -1422,6 +1502,7 @@ impl AppState {
         drag: &DragState,
         target_monitor: MonitorId,
         win_rect: &Rect,
+        cursor: Option<(i32, i32)>,
     ) {
         let source_monitor = drag.source_monitor;
 
@@ -1495,13 +1576,7 @@ impl AppState {
                 self.abandon_tiled_drop(drag);
                 return;
             };
-            let (cursor_x, cursor_y) =
-                leopardwm_platform_win32::get_cursor_pos().unwrap_or_else(|| {
-                    (
-                        win_rect.x + win_rect.width / 2,
-                        win_rect.y + win_rect.height / 2,
-                    )
-                });
+            let (cursor_x, cursor_y) = cursor.unwrap_or_else(|| drag_cursor_position(win_rect));
             let target_row = target_row_for_cursor(workspace, target_viewport, cursor_y);
             let column_bounds =
                 column_bounds_from_placements_for_row(workspace, target_viewport, target_row);
@@ -1763,6 +1838,7 @@ impl AppState {
         drag: &DragState,
         target_monitor: MonitorId,
         win_rect: &Rect,
+        cursor: Option<(i32, i32)>,
     ) {
         use crate::state::DRAG_PLACEHOLDER_HWND;
         let source_monitor = drag.source_monitor;
@@ -1946,7 +2022,7 @@ impl AppState {
         } else {
             // No placeholder found — fall back to full merge (cross-monitor or edge case).
             self.clear_drag_placeholder();
-            self.execute_window_merge(hwnd, drag, target_monitor, win_rect);
+            self.execute_window_merge(hwnd, drag, target_monitor, win_rect, cursor);
         }
     }
 
@@ -2411,20 +2487,17 @@ fn compute_target_column_index(bounds: &[ColumnBound], screen_x: i32) -> Option<
         .map(|b| b.column_index)
 }
 
-/// Compute the bounding rect of a column from its placements.
-fn compute_column_rect(
-    workspace: &leopardwm_core_layout::Workspace,
-    viewport: Rect,
+fn column_rect_from_placements(
+    placements: &[leopardwm_core_layout::WindowPlacement],
     row_index: usize,
     column_index: usize,
 ) -> Option<Rect> {
-    let placements = workspace.compute_placements_animated(viewport);
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_right = i32::MIN;
     let mut max_bottom = i32::MIN;
     let mut found = false;
-    for p in &placements {
+    for p in placements {
         if p.row_index == row_index
             && p.column_index == column_index
             && p.visibility == Visibility::Visible
@@ -2446,6 +2519,17 @@ fn compute_column_rect(
     } else {
         None
     }
+}
+
+/// Compute the bounding rect of a column from its placements.
+fn compute_column_rect(
+    workspace: &leopardwm_core_layout::Workspace,
+    viewport: Rect,
+    row_index: usize,
+    column_index: usize,
+) -> Option<Rect> {
+    let placements = workspace.compute_placements_animated(viewport);
+    column_rect_from_placements(&placements, row_index, column_index)
 }
 
 pub(crate) fn is_safe_drag_band(target_rect: &Rect, cursor_y: i32) -> bool {
