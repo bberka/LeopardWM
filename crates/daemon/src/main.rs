@@ -1570,6 +1570,23 @@ fn setup_window_hooks(
 
     {
         let (tx, rx) = std::sync::mpsc::channel();
+        if let Err(error) = leopardwm_platform_win32::set_display_power_sender(tx) {
+            warn!("Failed to register display power sender: {}", error);
+        } else {
+            match spawn_forwarding_thread(
+                "display-power-fwd",
+                rx,
+                event_tx.clone(),
+                DaemonEvent::DisplayPower,
+            ) {
+                Ok(handle) => thread_handles.push(handle),
+                Err(error) => warn!("{}", error),
+            }
+        }
+    }
+
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
         if let Err(error) = leopardwm_platform_win32::set_session_lock_sender(tx) {
             warn!("Failed to register session lock sender: {}", error);
         } else {
@@ -2221,7 +2238,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
         WindowEvent::DisplayChange | WindowEvent::WorkAreaChanged
     ) {
         leopardwm_platform_win32::clear_inset_cache();
-        let locked = {
+        let deferred = {
             let mut state = ctx.state.lock().await;
             state.refresh_high_contrast();
             state.invalidate_physical_display_change();
@@ -2232,15 +2249,17 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             if matches!(win_event, WindowEvent::DisplayChange) {
                 state.display_change_needs_full = true;
             }
-            if state.session_locked {
-                state.display_change_deferred_while_locked = true;
+            if state.display_reconcile_deferred() {
+                state.display_change_deferred = true;
+                true
+            } else {
+                false
             }
-            state.session_locked
         };
         if let Some(handle) = ctx.display_change_timer.take() {
             handle.abort();
         }
-        if locked {
+        if deferred {
             return;
         }
         // A work-area change coalesces fast; a topology/DPI change needs to
@@ -2263,7 +2282,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             state.focus_follows_mouse_generation =
                 state.focus_follows_mouse_generation.wrapping_add(1);
             (
-                state.config.behavior.focus_follows_mouse && !state.session_locked,
+                state.config.behavior.focus_follows_mouse && !state.display_reconcile_deferred(),
                 state.config.behavior.focus_follows_mouse_delay_ms,
                 state.focus_follows_mouse_generation,
             )
@@ -2286,7 +2305,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             state.focus_follows_mouse_generation =
                 state.focus_follows_mouse_generation.wrapping_add(1);
             (
-                state.config.behavior.focus_follows_mouse,
+                state.config.behavior.focus_follows_mouse && !state.display_reconcile_deferred(),
                 state.config.behavior.focus_follows_mouse_delay_ms,
                 state.focus_follows_mouse_generation,
             )
@@ -4312,56 +4331,89 @@ async fn handle_focus_follows_mouse(
     }
 }
 
+async fn begin_display_deferral(
+    ctx: &mut EventLoopCtx<'_>,
+    set_flag: impl FnOnce(&mut AppState),
+    reason: &str,
+) {
+    let had_timer = ctx.display_change_timer.take().is_some_and(|handle| {
+        handle.abort();
+        true
+    });
+    abort_join_handle(ctx.focus_follows_mouse_timer.take());
+    abort_join_handle(ctx.idle_layout_reapply_timer.take());
+    if let Some((_, handle)) = ctx.display_change_apply_retry_timer.take() {
+        handle.abort();
+    }
+    let mut state = ctx.state.lock().await;
+    set_flag(&mut state);
+    state.display_change_pending = true;
+    if had_timer {
+        state.display_change_deferred = true;
+        state.display_change_needs_full = true;
+    }
+    info!("{reason} — deferring display reconciliation until displays return");
+}
+
+async fn end_display_deferral(
+    ctx: &mut EventLoopCtx<'_>,
+    clear_flag: impl FnOnce(&mut AppState),
+    reason: &str,
+) {
+    let should_reconcile = {
+        let mut state = ctx.state.lock().await;
+        let was_deferred = state.display_reconcile_deferred();
+        clear_flag(&mut state);
+        if state.display_reconcile_deferred() {
+            false
+        } else if was_deferred || state.display_change_deferred {
+            state.display_change_deferred = false;
+            state.display_change_pending = true;
+            state.display_change_needs_full = true;
+            true
+        } else {
+            false
+        }
+    };
+    if should_reconcile {
+        info!("{reason} — scheduling post-wake monitor reconciliation");
+        if let Some(handle) = ctx.display_change_timer.take() {
+            handle.abort();
+        }
+        let dc_tx = ctx.event_tx.clone();
+        *ctx.display_change_timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = dc_tx.send(DaemonEvent::DisplayChangeSettled).await;
+        }));
+    }
+}
+
+async fn handle_display_power_event(
+    ctx: &mut EventLoopCtx<'_>,
+    event: leopardwm_platform_win32::DisplayPowerEvent,
+) {
+    match event {
+        leopardwm_platform_win32::DisplayPowerEvent::Off => {
+            begin_display_deferral(ctx, |s| s.display_powered_off = true, "Display powered off")
+                .await;
+        }
+        leopardwm_platform_win32::DisplayPowerEvent::On => {
+            end_display_deferral(ctx, |s| s.display_powered_off = false, "Display powered on")
+                .await;
+        }
+    }
+}
+
 async fn handle_session_lock_event(
     ctx: &mut EventLoopCtx<'_>,
     event: leopardwm_platform_win32::SessionLockEvent,
 ) {
     match event {
         leopardwm_platform_win32::SessionLockEvent::Locked => {
-            let had_timer = ctx.display_change_timer.take().is_some_and(|handle| {
-                handle.abort();
-                true
-            });
-            abort_join_handle(ctx.focus_follows_mouse_timer.take());
-            abort_join_handle(ctx.idle_layout_reapply_timer.take());
-            if let Some((_, handle)) = ctx.display_change_apply_retry_timer.take() {
-                handle.abort();
-            }
-            let mut state = ctx.state.lock().await;
-            state.session_locked = true;
-            state.display_change_pending = true;
-            if had_timer {
-                state.display_change_deferred_while_locked = true;
-                state.display_change_needs_full = true;
-            }
-            info!("Session locked — deferring display reconciliation until unlock");
+            begin_display_deferral(ctx, |s| s.session_locked = true, "Session locked").await;
         }
         leopardwm_platform_win32::SessionLockEvent::Unlocked => {
-            let should_reconcile = {
-                let mut state = ctx.state.lock().await;
-                let was_locked = state.session_locked;
-                let deferred = state.display_change_deferred_while_locked;
-                state.session_locked = false;
-                state.display_change_deferred_while_locked = false;
-                if was_locked || deferred {
-                    state.display_change_pending = true;
-                    state.display_change_needs_full = true;
-                    true
-                } else {
-                    false
-                }
-            };
-            if should_reconcile {
-                info!("Session unlocked — scheduling post-unlock monitor reconciliation");
-                if let Some(handle) = ctx.display_change_timer.take() {
-                    handle.abort();
-                }
-                let dc_tx = ctx.event_tx.clone();
-                *ctx.display_change_timer = Some(tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    let _ = dc_tx.send(DaemonEvent::DisplayChangeSettled).await;
-                }));
-            }
+            end_display_deferral(ctx, |s| s.session_locked = false, "Session unlocked").await;
         }
     }
 }
@@ -4369,8 +4421,8 @@ async fn handle_session_lock_event(
 async fn handle_display_change_settled(ctx: &mut EventLoopCtx<'_>) {
     {
         let mut state = ctx.state.lock().await;
-        if state.session_locked {
-            state.display_change_deferred_while_locked = true;
+        if state.display_reconcile_deferred() {
+            state.display_change_deferred = true;
             state.display_change_needs_full = true;
             return;
         }
@@ -5017,6 +5069,7 @@ async fn main() -> Result<()> {
                 handle_focus_follows_mouse(&mut ctx, request).await
             }
             DaemonEvent::SuspendResume(event) => state.lock().await.handle_suspend_resume(event),
+            DaemonEvent::DisplayPower(event) => handle_display_power_event(&mut ctx, event).await,
             DaemonEvent::SessionLock(event) => handle_session_lock_event(&mut ctx, event).await,
             DaemonEvent::PowerStateChanged {
                 on_battery_or_saver,
