@@ -70,6 +70,95 @@ static SESSION_LOCK_SENDER: std::sync::Mutex<Option<mpsc::Sender<SessionLockEven
 /// Unique identifier for a registered hotkey.
 pub type HotkeyId = i32;
 
+/// Side constraints for standard modifier keys on a hotkey binding pattern.
+///
+/// For Ctrl, Shift, and Win: neither bit set means either side matches; setting
+/// left or right restricts to that side alone; setting both requires both sides.
+/// For Alt: `Alt` and `LAlt` both normalize to `alt = true` with neither Alt
+/// side bit set (left Alt only, preserving existing stable IDs); `ralt` alone
+/// means right Alt only; both `lalt` and `ralt` requires both Alt keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ModifierSides {
+    pub lctrl: bool,
+    pub rctrl: bool,
+    pub lalt: bool,
+    pub ralt: bool,
+    pub lshift: bool,
+    pub rshift: bool,
+    pub lwin: bool,
+    pub rwin: bool,
+}
+
+impl ModifierSides {
+    /// Pack the 8 side flags into a byte for stable IDs and deterministic ordering.
+    pub fn bits(self) -> u8 {
+        (self.lctrl as u8)
+            | (self.rctrl as u8) << 1
+            | (self.lalt as u8) << 2
+            | (self.ralt as u8) << 3
+            | (self.lshift as u8) << 4
+            | (self.rshift as u8) << 5
+            | (self.lwin as u8) << 6
+            | (self.rwin as u8) << 7
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.bits() == 0
+    }
+
+    fn from_bits(bits: u8) -> Self {
+        let has = |bit: u8| bits & (1 << bit) != 0;
+        Self {
+            lctrl: has(0),
+            rctrl: has(1),
+            lalt: has(2),
+            ralt: has(3),
+            lshift: has(4),
+            rshift: has(5),
+            lwin: has(6),
+            rwin: has(7),
+        }
+    }
+}
+
+/// Physical modifier keys currently held down, sampled independently per side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct HeldModifiers {
+    pub lctrl: bool,
+    pub rctrl: bool,
+    pub lalt: bool,
+    pub ralt: bool,
+    pub lshift: bool,
+    pub rshift: bool,
+    pub lwin: bool,
+    pub rwin: bool,
+    /// F13–F24 held as modifiers. Bit `i` (0..=11) is F13+`i` (vk 0x7C..=0x87).
+    pub fn_mods: u16,
+}
+
+impl HeldModifiers {
+    /// Return a copy with left Ctrl cleared, used for the AltGr retry pass.
+    pub fn without_lctrl(self) -> Self {
+        Self {
+            lctrl: false,
+            ..self
+        }
+    }
+
+    /// Collapse held keys into the generic recorder representation.
+    /// Alt records left Alt only; side-specific constraints are never emitted.
+    pub fn to_generic_modifiers(self) -> Modifiers {
+        Modifiers {
+            ctrl: self.lctrl || self.rctrl,
+            alt: self.lalt,
+            shift: self.lshift || self.rshift,
+            win: self.lwin || self.rwin,
+            fn_mods: self.fn_mods,
+            sides: ModifierSides::default(),
+        }
+    }
+}
+
 /// Keyboard modifiers for hotkeys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {
@@ -79,6 +168,25 @@ pub struct Modifiers {
     pub win: bool,
     /// F13–F24 held as modifiers. Bit `i` (0..=11) is F13+`i` (vk 0x7C..=0x87).
     pub fn_mods: u16,
+    /// Side-specific constraints (`LCtrl`, `RCtrl`, `RAlt`, `LShift`, `RShift`,
+    /// `LWin`, `RWin`, or `LAlt+RAlt`). Empty for generic bindings and `Alt`/`LAlt`.
+    pub sides: ModifierSides,
+}
+
+fn group_matches(present: bool, req_left: bool, req_right: bool, left: bool, right: bool) -> bool {
+    if !present {
+        return !left && !right;
+    }
+    match (req_left, req_right) {
+        (false, false) => left || right,
+        (true, false) => left && !right,
+        (false, true) => right && !left,
+        (true, true) => left && right,
+    }
+}
+
+fn group_overlaps(a_left: bool, a_right: bool, b_left: bool, b_right: bool) -> bool {
+    (!a_left && !a_right) || (!b_left && !b_right) || (a_left == b_left && a_right == b_right)
 }
 
 /// Map a virtual key in the F13–F24 range (0x7C..=0x87) to its [`Modifiers::fn_mods`]
@@ -98,14 +206,127 @@ impl Modifiers {
         }
     }
 
-    /// Pack Ctrl/Alt/Shift/Win into bits 0–3 and F13–F24 into bits 4–15
-    /// to derive hotkey IDs independent of config iteration order.
+    /// Pack Ctrl/Alt/Shift/Win into bits 0–3, F13–F24 into bits 4–15, and
+    /// side constraints into bits 16–23 to derive hotkey IDs independent of
+    /// config iteration order.
     pub fn bits(&self) -> i32 {
         (self.ctrl as i32)
             | (self.alt as i32) << 1
             | (self.shift as i32) << 2
             | (self.win as i32) << 3
             | (self.fn_mods as i32) << 4
+            | (self.sides.bits() as i32) << 16
+    }
+
+    /// Inverse of [`Modifiers::bits`].
+    pub fn from_bits(bits: i32) -> Self {
+        Self {
+            ctrl: bits & 1 != 0,
+            alt: bits & 2 != 0,
+            shift: bits & 4 != 0,
+            win: bits & 8 != 0,
+            fn_mods: (bits >> 4) as u16 & 0x0FFF,
+            sides: ModifierSides::from_bits((bits >> 16) as u8),
+        }
+    }
+
+    /// True if this binding pattern uses any side-specific constraint beyond
+    /// generic Ctrl/Shift/Win and left-only Alt/LAlt.
+    pub fn has_side_specific(&self) -> bool {
+        !self.sides.is_empty()
+    }
+
+    /// True if this binding requires right Alt (`RAlt` or `Alt+RAlt`/`LAlt+RAlt`).
+    pub fn requires_ralt(&self) -> bool {
+        self.alt && self.sides.ralt
+    }
+
+    /// Number of side-constrained modifier groups (higher wins when overlapping
+    /// bindings match the same held keys).
+    pub fn specificity(&self) -> u8 {
+        u8::from(self.ctrl && (self.sides.lctrl || self.sides.rctrl))
+            + u8::from(self.alt && (self.sides.lalt || self.sides.ralt))
+            + u8::from(self.shift && (self.sides.lshift || self.sides.rshift))
+            + u8::from(self.win && (self.sides.lwin || self.sides.rwin))
+    }
+
+    /// True if `held` satisfies this binding's exact modifier and side pattern.
+    /// Generic Ctrl/Shift/Win match either or both sides; Alt/LAlt matches left
+    /// Alt only.
+    pub fn matches(&self, held: HeldModifiers) -> bool {
+        if self.fn_mods != held.fn_mods {
+            return false;
+        }
+        let alt_matches = if !self.alt {
+            !held.lalt && !held.ralt
+        } else if self.sides.lalt && self.sides.ralt {
+            held.lalt && held.ralt
+        } else if self.sides.ralt {
+            held.ralt && !held.lalt
+        } else {
+            held.lalt && !held.ralt
+        };
+        alt_matches
+            && group_matches(
+                self.ctrl,
+                self.sides.lctrl,
+                self.sides.rctrl,
+                held.lctrl,
+                held.rctrl,
+            )
+            && group_matches(
+                self.shift,
+                self.sides.lshift,
+                self.sides.rshift,
+                held.lshift,
+                held.rshift,
+            )
+            && group_matches(
+                self.win,
+                self.sides.lwin,
+                self.sides.rwin,
+                held.lwin,
+                held.rwin,
+            )
+    }
+
+    /// True if some physical held-modifier state satisfies both binding patterns.
+    pub fn overlaps(&self, other: &Modifiers) -> bool {
+        if self.fn_mods != other.fn_mods
+            || self.ctrl != other.ctrl
+            || self.alt != other.alt
+            || self.shift != other.shift
+            || self.win != other.win
+        {
+            return false;
+        }
+        let alt_overlaps = if !self.alt {
+            true
+        } else {
+            (self.sides.lalt, self.sides.ralt) == (other.sides.lalt, other.sides.ralt)
+        };
+        alt_overlaps
+            && (!self.ctrl
+                || group_overlaps(
+                    self.sides.lctrl,
+                    self.sides.rctrl,
+                    other.sides.lctrl,
+                    other.sides.rctrl,
+                ))
+            && (!self.shift
+                || group_overlaps(
+                    self.sides.lshift,
+                    self.sides.rshift,
+                    other.sides.lshift,
+                    other.sides.rshift,
+                ))
+            && (!self.win
+                || group_overlaps(
+                    self.sides.lwin,
+                    self.sides.rwin,
+                    other.sides.lwin,
+                    other.sides.rwin,
+                ))
     }
 }
 
@@ -644,7 +865,14 @@ unsafe extern "system" fn sysevent_window_proc(
     }
 }
 
-fn sysevent_window_proc_inner(
+/// Keys and buttons released while the session was locked or asleep are never
+/// seen, so drop the state that waits for them.
+fn forget_missed_releases() {
+    crate::keyboard_hook::reset_focus_lock_state();
+    crate::user_press::cancel_active_modifier_drag();
+}
+
+pub(crate) fn sysevent_window_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: windows::Win32::Foundation::WPARAM,
@@ -714,7 +942,7 @@ fn sysevent_window_proc_inner(
                 "Session unlocked/connected (WM_WTSSESSION_CHANGE={})",
                 wparam.0
             );
-            crate::keyboard_hook::reset_focus_lock_state();
+            forget_missed_releases();
             let guard = SESSION_LOCK_SENDER
                 .lock()
                 .unwrap_or_else(recover_poisoned_mutex);
@@ -725,7 +953,7 @@ fn sysevent_window_proc_inner(
         }
         WM_POWERBROADCAST => {
             if matches!(wparam.0, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) {
-                crate::keyboard_hook::reset_focus_lock_state();
+                forget_missed_releases();
             }
             let lifecycle = match wparam.0 {
                 PBT_APMSUSPEND => Some(SuspendResumeEvent::Suspend),
@@ -928,10 +1156,133 @@ pub fn parse_vk(key: &str) -> Option<u32> {
     }
 }
 
+/// Add the Ctrl/Alt/Shift/Win modifier named by the upper-case `token`.
+/// Returns false, leaving `modifiers` unchanged, for any other token.
+fn apply_modifier_token(modifiers: &mut Modifiers, token: &str) -> bool {
+    match token {
+        "CTRL" | "CONTROL" => modifiers.ctrl = true,
+        "LCTRL" => {
+            modifiers.ctrl = true;
+            modifiers.sides.lctrl = true;
+        }
+        "RCTRL" => {
+            modifiers.ctrl = true;
+            modifiers.sides.rctrl = true;
+        }
+        "ALT" | "LALT" => {
+            modifiers.alt = true;
+            modifiers.sides.lalt = true;
+        }
+        "RALT" => {
+            modifiers.alt = true;
+            modifiers.sides.ralt = true;
+        }
+        "SHIFT" => modifiers.shift = true,
+        "LSHIFT" => {
+            modifiers.shift = true;
+            modifiers.sides.lshift = true;
+        }
+        "RSHIFT" => {
+            modifiers.shift = true;
+            modifiers.sides.rshift = true;
+        }
+        "WIN" | "SUPER" | "META" => modifiers.win = true,
+        "LWIN" => {
+            modifiers.win = true;
+            modifiers.sides.lwin = true;
+        }
+        "RWIN" => {
+            modifiers.win = true;
+            modifiers.sides.rwin = true;
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Alt and LAlt are identical (left only) and keep existing stable IDs by
+/// leaving both Alt side bits cleared unless RAlt is also required.
+fn normalize_left_alt(modifiers: &mut Modifiers) {
+    if modifiers.sides.lalt && !modifiers.sides.ralt {
+        modifiers.sides.lalt = false;
+    }
+}
+
+/// Parse a drag modifier such as "Win" or "Alt+RShift": the hotkey modifier
+/// names (plus "Menu" for Alt) joined by `+`, without a key.
+///
+/// Returns `Some(None)` for "none" or an empty string (disabled), and `None`
+/// when any part is not a modifier. F13–F24 are not drag modifiers.
+pub fn parse_drag_modifier_string(s: &str) -> Option<Option<Modifiers>> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    let mut modifiers = Modifiers::default();
+    for part in trimmed.split('+') {
+        let token = part.trim().to_ascii_uppercase();
+        let token = if token == "MENU" { "ALT" } else { &token };
+        if !apply_modifier_token(&mut modifiers, token) {
+            return None;
+        }
+    }
+    normalize_left_alt(&mut modifiers);
+    Some(Some(modifiers))
+}
+
+/// Format Ctrl/Alt/Shift/Win modifiers and their sides in the canonical form
+/// accepted by [`parse_drag_modifier_string`]. Empty modifiers format as "".
+pub fn format_modifiers(modifiers: Modifiers) -> String {
+    let sides = modifiers.sides;
+    let mut parts = Vec::new();
+    let mut push = |held: bool, left: bool, right: bool, names: [&'static str; 3]| {
+        if !held {
+            return;
+        }
+        if left {
+            parts.push(names[1]);
+        }
+        if right {
+            parts.push(names[2]);
+        }
+        if !left && !right {
+            parts.push(names[0]);
+        }
+    };
+    push(
+        modifiers.ctrl,
+        sides.lctrl,
+        sides.rctrl,
+        ["Ctrl", "LCtrl", "RCtrl"],
+    );
+    // Plain "Alt" already means left Alt, so both sides read "Alt+RAlt".
+    push(
+        modifiers.alt,
+        sides.lalt,
+        sides.ralt,
+        ["Alt", "Alt", "RAlt"],
+    );
+    push(
+        modifiers.shift,
+        sides.lshift,
+        sides.rshift,
+        ["Shift", "LShift", "RShift"],
+    );
+    push(
+        modifiers.win,
+        sides.lwin,
+        sides.rwin,
+        ["Win", "LWin", "RWin"],
+    );
+    parts.join("+")
+}
+
 /// Parse a hotkey string like "Win+Shift+H" into modifiers and virtual key code.
 ///
-/// Modifier tokens are Ctrl/Alt/Shift/Win plus F13–F24 (e.g. "F13+H"); F1–F12
-/// are keys only, never modifiers. The final token is always the key.
+/// Modifier tokens are Ctrl/Alt/Shift/Win, side-specific LCtrl/RCtrl/LAlt/RAlt/
+/// LShift/RShift/LWin/RWin (case-insensitive), plus F13–F24 (e.g. "F13+H");
+/// F1–F12 are keys only, never modifiers. `Alt` and `LAlt` both normalize to
+/// left Alt only. The final token is always the key.
 ///
 /// Returns modifiers and virtual key code if valid.
 pub fn parse_hotkey_string(s: &str) -> Option<(Modifiers, u32)> {
@@ -943,14 +1294,12 @@ pub fn parse_hotkey_string(s: &str) -> Option<(Modifiers, u32)> {
     let mut modifiers = Modifiers::default();
 
     for part in &parts[..parts.len() - 1] {
-        match part.to_uppercase().as_str() {
-            "CTRL" | "CONTROL" => modifiers.ctrl = true,
-            "ALT" => modifiers.alt = true,
-            "SHIFT" => modifiers.shift = true,
-            "WIN" | "SUPER" | "META" => modifiers.win = true,
-            other => modifiers.fn_mods |= parse_vk(other).and_then(fn_mod_bit)?,
+        let token = part.to_uppercase();
+        if !apply_modifier_token(&mut modifiers, &token) {
+            modifiers.fn_mods |= parse_vk(&token).and_then(fn_mod_bit)?;
         }
     }
+    normalize_left_alt(&mut modifiers);
 
     let key = parts.last()?;
     let vk = parse_vk(key)?;
@@ -958,9 +1307,10 @@ pub fn parse_hotkey_string(s: &str) -> Option<(Modifiers, u32)> {
     Some((modifiers, vk))
 }
 
-/// Format a hotkey in the canonical form accepted by [`parse_hotkey_string`].
+/// Format a hotkey in the canonical generic form accepted by [`parse_hotkey_string`].
+/// Returns `None` for side-specific modifiers so the recorder stays generic.
 pub fn format_hotkey(modifiers: Modifiers, vk: u32) -> Option<String> {
-    if modifiers.fn_mods & !0x0FFF != 0 {
+    if modifiers.fn_mods & !0x0FFF != 0 || modifiers.has_side_specific() {
         return None;
     }
 
@@ -1041,21 +1391,15 @@ mod tests {
             .lock()
             .unwrap_or_else(recover_poisoned_mutex)
             .take();
-        let session_lock_previous = SESSION_LOCK_SENDER
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex)
-            .take();
         let power_previous = POWER_STATE_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex)
             .take();
         let (display_tx, display_rx) = mpsc::channel();
         let (suspend_tx, suspend_rx) = mpsc::channel();
-        let (session_lock_tx, session_lock_rx) = mpsc::channel();
         let (power_tx, power_rx) = mpsc::channel();
         set_display_change_sender(display_tx).unwrap();
         set_suspend_resume_sender(suspend_tx).unwrap();
-        set_session_lock_sender(session_lock_tx).unwrap();
         set_power_state_sender(power_tx).unwrap();
 
         clear_system_event_senders();
@@ -1063,7 +1407,6 @@ mod tests {
         let bound = std::time::Duration::from_secs(1);
         let display = display_rx.recv_timeout(bound);
         let suspend = suspend_rx.recv_timeout(bound);
-        let session_lock = session_lock_rx.recv_timeout(bound);
         let power = power_rx.recv_timeout(bound);
         *DISPLAY_CHANGE_SENDER
             .lock()
@@ -1071,17 +1414,10 @@ mod tests {
         *SUSPEND_RESUME_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex) = suspend_previous;
-        *SESSION_LOCK_SENDER
-            .lock()
-            .unwrap_or_else(recover_poisoned_mutex) = session_lock_previous;
         *POWER_STATE_SENDER
             .lock()
             .unwrap_or_else(recover_poisoned_mutex) = power_previous;
         assert_eq!(display.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
-        assert_eq!(
-            session_lock.unwrap_err(),
-            mpsc::RecvTimeoutError::Disconnected
-        );
         assert_eq!(suspend.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
         assert_eq!(power.unwrap_err(), mpsc::RecvTimeoutError::Disconnected);
     }
@@ -1093,6 +1429,10 @@ mod tests {
             .lock()
             .unwrap_or_else(recover_poisoned_mutex);
         let _guard = HOTKEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
+        // These messages also cancel a modifier drag another test may be running.
+        let _drag_guard = crate::user_press::PRESS_COUNT_TEST_LOCK
             .lock()
             .unwrap_or_else(recover_poisoned_mutex);
         for (message, kind) in [
@@ -1129,6 +1469,9 @@ mod tests {
             .lock()
             .unwrap_or_else(recover_poisoned_mutex);
         let _guard = HOTKEY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(recover_poisoned_mutex);
+        let _drag_guard = crate::user_press::PRESS_COUNT_TEST_LOCK
             .lock()
             .unwrap_or_else(recover_poisoned_mutex);
         let previous = SUSPEND_RESUME_SENDER
@@ -1519,6 +1862,125 @@ mod tests {
         let (mods, vk) = parse_hotkey_string("F13").unwrap();
         assert_eq!(mods.fn_mods, 0);
         assert_eq!(vk, 0x7C);
+
+        // Side-specific tokens (case-insensitive) and Alt/LAlt equivalence.
+        assert_eq!(parse_hotkey_string("Alt+H"), parse_hotkey_string("lalt+h"));
+        assert_eq!(
+            parse_hotkey_string("Alt+H"),
+            parse_hotkey_string("Alt+LAlt+H")
+        );
+        assert_eq!(
+            parse_hotkey_string("Alt+RAlt+H"),
+            parse_hotkey_string("lalt+ralt+h")
+        );
+        assert_ne!(parse_hotkey_string("Alt+H"), parse_hotkey_string("RAlt+H"));
+        assert_ne!(
+            parse_hotkey_string("RAlt+H"),
+            parse_hotkey_string("Alt+RAlt+H")
+        );
+        assert_eq!(
+            parse_hotkey_string("Ctrl+LCtrl+H"),
+            parse_hotkey_string("lctrl+h")
+        );
+        assert_eq!(
+            parse_hotkey_string("Ctrl+LCtrl+RCtrl+H"),
+            parse_hotkey_string("lctrl+rctrl+h")
+        );
+        let side_bindings = [
+            "lctrl+H",
+            "RCtrl+H",
+            "lctrl+rctrl+H",
+            "ralt+H",
+            "lalt+ralt+H",
+            "LShift+H",
+            "rshift+H",
+            "lwin+H",
+            "RWin+H",
+        ];
+        let mut ids = std::collections::HashSet::new();
+        ids.insert(Hotkey::stable_id(
+            parse_hotkey_string("Ctrl+H").unwrap().0,
+            super::vk::H,
+        ));
+        ids.insert(Hotkey::stable_id(
+            parse_hotkey_string("Alt+H").unwrap().0,
+            super::vk::H,
+        ));
+        ids.insert(Hotkey::stable_id(
+            parse_hotkey_string("Shift+H").unwrap().0,
+            super::vk::H,
+        ));
+        ids.insert(Hotkey::stable_id(
+            parse_hotkey_string("Win+H").unwrap().0,
+            super::vk::H,
+        ));
+        for chord in side_bindings {
+            let (parsed, parsed_vk) = parse_hotkey_string(chord).unwrap();
+            assert_eq!(parsed_vk, super::vk::H, "{chord}");
+            assert!(parsed.has_side_specific(), "{chord}");
+            assert!(format_hotkey(parsed, parsed_vk).is_none(), "{chord}");
+            assert!(
+                ids.insert(Hotkey::stable_id(parsed, parsed_vk)),
+                "collision for {chord}"
+            );
+        }
+        assert!(format_hotkey(parse_hotkey_string("LAlt+H").unwrap().0, super::vk::H).is_some());
+        for rejected in [
+            "LControl+H",
+            "RControl+H",
+            "LMeta+H",
+            "RMeta+H",
+            "LSuper+H",
+            "RSuper+H",
+            "LAlt",
+            "RCtrl",
+        ] {
+            assert!(parse_hotkey_string(rejected).is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn drag_modifier_names_parse_format_and_round_trip() {
+        for (input, canonical) in [
+            ("ctrl", "Ctrl"),
+            ("Control", "Ctrl"),
+            ("LCtrl", "LCtrl"),
+            ("rctrl", "RCtrl"),
+            ("lctrl+RCtrl", "LCtrl+RCtrl"),
+            ("Ctrl+LCtrl", "LCtrl"),
+            ("Alt", "Alt"),
+            ("LAlt", "Alt"),
+            ("menu", "Alt"),
+            ("RAlt", "RAlt"),
+            ("RAlt+LAlt", "Alt+RAlt"),
+            ("Shift", "Shift"),
+            ("LShift", "LShift"),
+            ("RSHIFT", "RShift"),
+            ("win", "Win"),
+            ("Super", "Win"),
+            ("Meta", "Win"),
+            ("LWin", "LWin"),
+            ("RWin", "RWin"),
+            (" shift + alt ", "Alt+Shift"),
+            ("rwin+rshift+ralt+rctrl", "RCtrl+RAlt+RShift+RWin"),
+        ] {
+            let modifiers = parse_drag_modifier_string(input)
+                .flatten()
+                .unwrap_or_else(|| panic!("rejected {input:?}"));
+            assert_eq!(format_modifiers(modifiers), canonical, "{input:?}");
+            assert_eq!(parse_drag_modifier_string(canonical), Some(Some(modifiers)));
+            assert_eq!(Modifiers::from_bits(modifiers.bits()), modifiers);
+            assert_ne!(modifiers.bits(), 0, "zero is reserved for disabled");
+        }
+        for disabled in ["", "  ", "none", "NONE"] {
+            assert_eq!(parse_drag_modifier_string(disabled), Some(None));
+        }
+        for invalid in [
+            "F1", "F13", "F24", "Win+F13", "Win+H", "Banana", "Ctrl+", "+Win", "Win++Alt",
+            "Win+none", "LMenu",
+        ] {
+            assert_eq!(parse_drag_modifier_string(invalid), None, "{invalid:?}");
+        }
     }
 
     #[test]

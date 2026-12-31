@@ -65,7 +65,7 @@ fn marked(window: HWND) -> bool {
     !unsafe { GetPropW(window, RECORD) }.0.is_null()
 }
 
-fn is_topmost(window: HWND) -> bool {
+pub(crate) fn is_topmost(window: HWND) -> bool {
     unsafe { GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
@@ -184,7 +184,8 @@ fn emergency_demote(id: WindowId) {
     }
 }
 
-fn z_order() -> Vec<WindowId> {
+/// Every top-level window, front to back.
+pub fn z_order() -> Vec<WindowId> {
     let mut result = Vec::new();
     let mut seen = HashSet::new();
     let mut next = unsafe { GetTopWindow(None).ok() };
@@ -620,7 +621,7 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetWindowRect, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, ShowWindow,
-        MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_QUIT,
+        MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP, WM_NULL, WM_QUIT,
         WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_POPUP, WS_VISIBLE,
     };
 
@@ -638,6 +639,11 @@ mod tests {
         fn GetThreadDesktop(thread: u32) -> *mut c_void;
         fn SetThreadDesktop(desktop: *mut c_void) -> i32;
         fn CloseDesktop(desktop: *mut c_void) -> i32;
+    }
+
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmDisableIME(thread: u32) -> i32;
     }
 
     static TEST_GATE: Mutex<()> = Mutex::new(());
@@ -661,6 +667,10 @@ mod tests {
             let guard = TEST_GATE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // With an IME, Windows loads its Text Services UI into this process on a private
+            // desktop, and a topmost write made while that loads succeeds without taking effect.
+            // The call covers every thread, so it needs the fixture's own child process.
+            assert_ne!(unsafe { ImmDisableIME(u32::MAX) }, 0);
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let desktop_name = format!(
                 "LeopardWM-topmost-test-{}-{}",
@@ -868,6 +878,7 @@ mod tests {
     const CHECK_POSITION: u32 = WM_APP + 1;
     static CHECKED_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
     static HOLD_WINDOW: AtomicUsize = AtomicUsize::new(0);
+    static MISS_PROBE: AtomicUsize = AtomicUsize::new(0);
     static HELD: AtomicBool = AtomicBool::new(false);
     static HELD_COUNT: AtomicUsize = AtomicUsize::new(0);
     static RESUMED: AtomicBool = AtomicBool::new(false);
@@ -881,6 +892,13 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == WM_NULL
+            && MISS_PROBE
+                .compare_exchange(window.0 as usize, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            std::thread::sleep(Duration::from_millis(80));
+        }
         if message == CHECK_POSITION {
             let mut rect = RECT::default();
             if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
@@ -974,6 +992,10 @@ mod tests {
 
         fn hold_next_reposition(&self) {
             HOLD_WINDOW.store(self.target.id as usize, Ordering::SeqCst);
+        }
+
+        fn miss_next_probe(&self) {
+            MISS_PROBE.store(self.target.id as usize, Ordering::SeqCst);
         }
 
         fn hang(&self) {
@@ -1638,14 +1660,43 @@ mod tests {
                 let a = owner.target;
                 promote(a);
                 REASSERT.store(2, Ordering::SeqCst);
-                let report = reconcile(&[], false, "test");
-                assert!(report.retry && report.cleared.is_empty());
-                assert!(is_topmost(window(a)) && marked(window(a)));
-                let report = reconcile(&[a], false, "test");
-                assert!(report.retry && report.set.is_empty() && report.cleared.is_empty());
-                assert!(is_topmost(window(a)) && marked(window(a)));
-                let report = reconcile(&[a], false, "test");
-                assert!(report.cleared.contains(&a.id) && report.set.contains(&a.id));
+                owner.miss_next_probe();
+                let mut reasserted_once = false;
+                pump_until(|| {
+                    if reasserted_once {
+                        return true;
+                    }
+                    let report = reconcile(&[], false, "test");
+                    assert!(report.retry && report.cleared.is_empty());
+                    assert!(is_topmost(window(a)) && marked(window(a)));
+                    reasserted_once = REASSERT.load(Ordering::SeqCst) == 1;
+                    reasserted_once
+                });
+                let mut reasserted_twice = false;
+                pump_until(|| {
+                    if reasserted_twice {
+                        return true;
+                    }
+                    let report = reconcile(&[a], false, "test");
+                    assert!(report.retry && report.set.is_empty() && report.cleared.is_empty());
+                    assert!(is_topmost(window(a)) && marked(window(a)));
+                    reasserted_twice = REASSERT.load(Ordering::SeqCst) == 0;
+                    reasserted_twice
+                });
+                let (mut cleared, mut set) = (false, false);
+                pump_until(|| {
+                    if cleared && set {
+                        return true;
+                    }
+                    let report = reconcile(&[a], false, "test");
+                    cleared |= report.cleared.contains(&a.id);
+                    set |= report.set.contains(&a.id);
+                    if !cleared {
+                        assert!(report.retry && report.set.is_empty());
+                    }
+                    assert!(set || report.retry);
+                    cleared && set
+                });
                 assert!(is_topmost(window(a)) && marked(window(a)));
                 assert!(GATE
                     .lock()
@@ -1658,13 +1709,23 @@ mod tests {
     }
 
     /// Promotes a float, repeating verify passes until it is observed topmost and recorded. A probe can
-    /// time out right after a thread starts, and a freshly created window now and then keeps its band
-    /// after a successful topmost write; verify repairs both, as it does in the daemon.
+    /// time out right after a thread starts; verify tries again, as it does in the daemon.
     fn promote(target: FloatTarget) {
         pump_until(|| {
             reconcile(&[target], true, "test");
             is_topmost(window(target)) && marked(window(target))
         });
+    }
+
+    /// Retries promotion until `target` is set, `reconcile` stops asking for a retry, or recovery starts.
+    fn promote_until_held(desired: &[FloatTarget], target: WindowId) -> Report {
+        loop {
+            let report = reconcile(desired, false, "test");
+            if report.set.contains(&target) || !report.retry || RECOVERING.load(Ordering::SeqCst) {
+                return report;
+            }
+            std::thread::yield_now();
+        }
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -1728,12 +1789,17 @@ mod tests {
                 .recv_timeout(bound)
                 .unwrap_or_else(|_| panic!("{name}: reconcile blocked on a stuck thread"))
         };
-        let first = pass(Vec::new());
-        let mut retired = hung.is_empty();
-        if retired {
-            check!(name, first.cleared.contains(&f.id));
+        let first = {
+            if hung.is_empty() {
+                float.miss_next_probe();
+            }
+            pass(Vec::new())
+        };
+        let mut retired = first.cleared.contains(&f.id);
+        if hung.is_empty() {
+            check!(name, retired || (first.retry && first.cleared.is_empty()));
         } else {
-            check!(name, first.retry && first.cleared.is_empty());
+            check!(name, !retired && first.retry && first.cleared.is_empty());
             let wanted = pass(vec![f]);
             check!(
                 name,
@@ -1862,7 +1928,8 @@ mod tests {
             // The owner holds the promotion's band change until RELEASE, so a recover that
             // waited for the gate or for the owner could not return before it.
             owner.hold_next_reposition();
-            let promoted = helpers.spawn(&fixture, move || reconcile(&[a], false, "test"));
+            owner.miss_next_probe();
+            let promoted = helpers.spawn(&fixture, move || promote_until_held(&[a], a.id));
             pump_until(|| HELD.load(Ordering::SeqCst));
             assert!(marked(window(a)));
             let ids = [a.id];
@@ -1879,9 +1946,23 @@ mod tests {
                 !RESUMED.load(Ordering::SeqCst),
                 "recover waited for the owner"
             );
+            owner.miss_next_probe();
             RELEASE.store(true, Ordering::SeqCst);
             let report = promoted.recv_timeout(Duration::from_secs(10)).unwrap();
             assert!(report.set.contains(&a.id));
+            let mut cleared = report.cleared.contains(&a.id);
+            assert!(cleared || report.retry);
+            if !cleared {
+                pump_until(|| {
+                    if cleared {
+                        return true;
+                    }
+                    let r = reconcile(&[], false, "test");
+                    cleared = r.cleared.contains(&a.id);
+                    assert!(cleared || r.retry);
+                    cleared
+                });
+            }
             assert!(!is_topmost(window(a)) && !marked(window(a)));
             assert!(GATE.lock().unwrap().owned.is_empty());
         });
@@ -1896,10 +1977,11 @@ mod tests {
             let responsive = Owner::spawn(&fixture);
             let mut helpers = Helpers::default();
             let (a, b) = (hung.target, responsive.target);
-            reconcile(&[b], false, "test");
-            assert!(is_topmost(window(b)) && marked(window(b)));
+            responsive.miss_next_probe();
+            promote(b);
             hung.hold_next_reposition();
-            let _promoting = helpers.spawn(&fixture, move || reconcile(&[a, b], false, "test"));
+            hung.miss_next_probe();
+            let _promoting = helpers.spawn(&fixture, move || promote_until_held(&[a, b], a.id));
             pump_until(|| HELD.load(Ordering::SeqCst));
             assert!(marked(window(a)));
             let budget = Duration::from_millis(100);
@@ -1920,8 +2002,8 @@ mod tests {
                 let owner = Owner::spawn(&fixture);
                 let mut helpers = Helpers::default();
                 let a = owner.target;
-                reconcile(&[a], false, "test");
-                assert!(is_topmost(window(a)) && marked(window(a)));
+                owner.miss_next_probe();
+                promote(a);
                 owner.hang();
                 pump_until(|| HELD.load(Ordering::SeqCst));
                 let budget = Duration::from_millis(100);
@@ -1942,8 +2024,8 @@ mod tests {
             let fixture = Fixture::enter();
             let owner = Owner::spawn(&fixture);
             let a = owner.target;
-            reconcile(&[a], false, "test");
-            assert!(is_topmost(window(a)) && marked(window(a)));
+            owner.miss_next_probe();
+            promote(a);
             GATE.lock().unwrap().owned.clear();
             owner.hang();
             pump_until(|| HELD.load(Ordering::SeqCst));
@@ -2002,8 +2084,8 @@ mod tests {
             let fixture = Fixture::enter();
             let owner = Owner::spawn(&fixture);
             let a = owner.target;
-            reconcile(&[a], false, "test");
-            assert!(is_topmost(window(a)) && marked(window(a)));
+            owner.miss_next_probe();
+            promote(a);
             owner.hang();
             pump_until(|| HELD.load(Ordering::SeqCst));
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())

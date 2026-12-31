@@ -1260,6 +1260,10 @@ input[type="range"]::-webkit-slider-thumb {
             <label class="toggle"><input type="checkbox" id="behavior-focus_crosses_monitors"><span class="track"></span><span class="thumb"></span></label>
           </div>
           <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.behavior.focus_wrap.label"></div><div class="field-desc" data-i18n="settings.behavior.focus_wrap.description"></div></div>
+            <label class="toggle"><input type="checkbox" id="behavior-focus_wrap"><span class="track"></span><span class="thumb"></span></label>
+          </div>
+          <div class="field">
             <div class="field-info"><div class="field-label" data-i18n="settings.behavior.move_crosses_monitors.label"></div><div class="field-desc" data-i18n="settings.behavior.move_crosses_monitors.description"></div></div>
             <label class="toggle"><input type="checkbox" id="behavior-move_crosses_monitors"><span class="track"></span><span class="thumb"></span></label>
           </div>
@@ -1336,6 +1340,16 @@ input[type="range"]::-webkit-slider-thumb {
               <div class="combobox-popup">
                 <div class="combobox-option selected" data-value="float" data-i18n="settings.text.fixed_size_float"></div>
                 <div class="combobox-option" data-value="tile" data-i18n="settings.text.fixed_size_tile"></div>
+              </div>
+            </div>
+          </div>
+          <div class="field">
+            <div class="field-info"><div class="field-label" data-i18n="settings.overview.layout.label"></div><div class="field-desc" data-i18n="settings.overview.layout.description"></div></div>
+            <div class="combobox" id="cb-overview-layout">
+              <button class="combobox-trigger" type="button"><span class="combobox-text" data-i18n="settings.text.overview_layout_grid"></span><svg class="combobox-chevron" viewBox="0 0 12 12"><path d="M2.15 4.65a.5.5 0 01.7 0L6 7.79l3.15-3.14a.5.5 0 11.7.7l-3.5 3.5a.5.5 0 01-.7 0l-3.5-3.5a.5.5 0 010-.7z"/></svg></button>
+              <div class="combobox-popup">
+                <div class="combobox-option selected" data-value="grid" data-i18n="settings.text.overview_layout_grid"></div>
+                <div class="combobox-option" data-value="strip" data-i18n="settings.text.overview_layout_strip"></div>
               </div>
             </div>
           </div>
@@ -2053,6 +2067,7 @@ function init(cfg) {
   setChecked('behavior-skip_empty_workspaces', cfg.behavior.skip_empty_workspaces === true);
   setChecked('behavior-follow_window_to_workspace', cfg.behavior.follow_window_to_workspace === true);
   setChecked('behavior-focus_crosses_monitors', cfg.behavior.focus_crosses_monitors === true);
+  setChecked('behavior-focus_wrap', cfg.behavior.focus_wrap === true);
   setChecked('behavior-move_crosses_monitors', cfg.behavior.move_crosses_monitors === true);
   setChecked('behavior-move_window_across_rows', cfg.behavior.move_window_across_rows === true);
   setChecked('behavior-fullscreen_follows_focus', cfg.behavior.fullscreen_follows_focus !== false);
@@ -2068,6 +2083,7 @@ function init(cfg) {
   setVal('behavior-drag_modifier', dragMod.trim().toLowerCase() === 'none' ? '' : dragMod);
   setCb('cb-behavior-new_window_monitor', cfg.behavior.new_window_monitor || 'opening');
   setCb('cb-behavior-fixed_size_windows', cfg.behavior.fixed_size_windows || 'float');
+  setCb('cb-overview-layout', (cfg.overview && cfg.overview.layout) || 'grid');
   setCb('cb-overview-render', (cfg.overview && cfg.overview.render) || 'live');
 
   if (cfg.hotkeys) {
@@ -2423,17 +2439,51 @@ function addHotkeyRow(key, cmd, extra, category, implicit) {
   attachRecorder(tr.querySelector('.hk-key'));
 }
 
-/* Canonicalize a combo so equivalent orderings collide: modifiers in a fixed
-   order (Ctrl, Alt, Win, Shift) with the non-modifier key last. Without this,
-   "Win+Ctrl+Escape" and "Ctrl+Win+Escape" bucket as distinct and a real clash
-   slips through. */
+/* Canonicalize a combo so equivalent orderings, aliases, and Alt/LAlt
+   collide while keeping distinct side-specific modifiers separate. */
 function normalizeCombo(v) {
-  var order = { Ctrl: 0, Alt: 1, Win: 2, Shift: 3 };
-  for (var n = 13; n <= 24; n++) { order['F' + n] = n - 9; } /* F13..F24 sort after Shift */
+  var aliases = {
+    CTRL: 'Ctrl', CONTROL: 'Ctrl', LCTRL: 'LCtrl', RCTRL: 'RCtrl',
+    ALT: 'Alt', LALT: 'Alt', RALT: 'RAlt',
+    WIN: 'Win', SUPER: 'Win', META: 'Win', LWIN: 'LWin', RWIN: 'RWin',
+    SHIFT: 'Shift', LSHIFT: 'LShift', RSHIFT: 'RShift'
+  };
   var parts = v.split('+').map(function(p) { return p.trim(); }).filter(Boolean);
-  var mods = parts.filter(function(p) { return p in order; }).sort(function(a, b) { return order[a] - order[b]; });
-  var keys = parts.filter(function(p) { return !(p in order); });
-  return mods.concat(keys).join('+');
+  if (!parts.length) return '';
+  var keyRaw = parts.pop();
+  var keyUpper = keyRaw.toUpperCase();
+  var key = KEY_SYMBOLS[keyUpper] || keyUpper;
+  var has = Object.create(null);
+  var extra = [];
+  parts.forEach(function(p) {
+    var upper = p.toUpperCase();
+    if (aliases[upper]) {
+      if (upper === 'LALT' || upper === 'ALT') has.LAlt = true;
+      else has[aliases[upper]] = true;
+    } else if (/^F(1[3-9]|2[0-4])$/.test(upper)) {
+      has[upper] = true;
+    } else {
+      extra.push(p);
+    }
+  });
+  var mods = [];
+  if (has.LCtrl) mods.push('LCtrl');
+  if (has.RCtrl) mods.push('RCtrl');
+  if (has.Ctrl && !has.LCtrl && !has.RCtrl) mods.push('Ctrl');
+  if (has.LAlt && has.RAlt) { mods.push('LAlt', 'RAlt'); }
+  else if (has.RAlt) mods.push('RAlt');
+  else if (has.LAlt) mods.push('Alt');
+  if (has.LWin) mods.push('LWin');
+  if (has.RWin) mods.push('RWin');
+  if (has.Win && !has.LWin && !has.RWin) mods.push('Win');
+  if (has.LShift) mods.push('LShift');
+  if (has.RShift) mods.push('RShift');
+  if (has.Shift && !has.LShift && !has.RShift) mods.push('Shift');
+  for (var f = 13; f <= 24; f++) {
+    var fn = 'F' + f;
+    if (has[fn]) mods.push(fn);
+  }
+  return mods.concat(extra, key).join('+');
 }
 
 /* Flag any combo bound to more than one command. Pure client-side check run
@@ -2938,6 +2988,7 @@ function readConfig(splitReads) {
       skip_empty_workspaces: checked('behavior-skip_empty_workspaces'),
       follow_window_to_workspace: checked('behavior-follow_window_to_workspace'),
       focus_crosses_monitors: checked('behavior-focus_crosses_monitors'),
+      focus_wrap: checked('behavior-focus_wrap'),
       move_crosses_monitors: checked('behavior-move_crosses_monitors'),
       move_window_across_rows: checked('behavior-move_window_across_rows'),
       fullscreen_follows_focus: checked('behavior-fullscreen_follows_focus'),
@@ -2982,6 +3033,7 @@ function readConfig(splitReads) {
       names: readWorkspaceNames()
     },
     overview: {
+      layout: cbVal('cb-overview-layout'),
       render: cbVal('cb-overview-render')
     },
     glazewm_compat: {
@@ -3705,7 +3757,7 @@ const rows = [];
 const tbody = { appendChild(row) { rows.push(row); }, set innerHTML(_) { rows.length = 0; } };
 const controls = {};
 global.document = {
-  getElementById(id) { return id === 'hotkeys-body' ? tbody : (controls[id] ||= {value:''}); },
+  getElementById(id) { return id === 'hotkeys-body' ? tbody : (controls[id] ||= {value:'', dataset:{}, querySelectorAll: () => [], querySelector: () => ({textContent:''})}); },
   querySelectorAll(selector) { return selector === '#hotkeys-body tr[data-cmd]' ? rows.filter(row => row.dataset.cmd) : []; },
   querySelector() { return null; },
   createElement() {
@@ -3738,7 +3790,8 @@ global.readPresets = () => [0.5];
 global.lastValidDefaultWidthPreset = 1;
 global.lastValidSecondaryWidthPreset = null;
 global.lastValidWidthPresets = [0.5];
-global.num = () => 0; global.cbVal = global.val = () => ''; global.checked = () => false;
+global.num = () => 0; global.val = () => ''; global.checked = () => false;
+eval(section('function cbVal(', 'function hexToInput('));
 global.inputToHex = () => ''; global.readWorkspaceRows = global.readRules = global.readWorkspaceNames = () => [];
 global.readRowSplit = () => ['100%']; global.gestureCaptureSecs = 0; global.configSnapshot = {};
 const bindings = {'Ctrl+Alt+Bracket_Left':'focus_left', 'Ctrl+Alt+[':'focus_right'};
@@ -3759,6 +3812,36 @@ for (const spelling of ['Ctrl+Alt+Bracket_Left', 'ctrl+alt+Bracket_Left',
     assert.deepStrictEqual(saved.disabled, []);
   });
 }
+for (const spelling of ['rctrl+lshift+Bracket_Left', ' LAlt + H ', 'RWin+LShift+[', 'lctrl+ralt+h']) {
+  const user = {[spelling]:'focus_left'};
+  const commands = new Set(Object.values(user));
+  const merged = Object.assign(
+    Object.fromEntries(Object.entries(DEFAULT_HOTKEYS).filter(([, cmd]) => !commands.has(cmd))),
+    user
+  );
+  loadHotkeysSorted(merged, 'Ctrl+Alt', []);
+  check('non-occupying side-specific ' + spelling, () => {
+    const saved = readConfig().hotkeys;
+    assert.equal(saved[spelling], 'focus_left');
+    assert.equal(rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-key').value, humanizeKey(spelling));
+    assert(Object.values(saved).includes('move_window_left'));
+    assert.deepStrictEqual(saved.disabled, []);
+  });
+}
+check('side-specific normalizeCombo and recorder stay generic', () => {
+  assert.equal(normalizeCombo('Alt+H'), normalizeCombo('lalt+h'));
+  assert.equal(normalizeCombo('Alt+RAlt+H'), normalizeCombo('lalt+ralt+h'));
+  assert.equal(normalizeCombo('Ctrl+LCtrl+H'), normalizeCombo('lctrl+h'));
+  assert.equal(normalizeCombo('Ctrl+LCtrl+RCtrl+H'), normalizeCombo('lctrl+rctrl+h'));
+  assert.notEqual(normalizeCombo('Ctrl+H'), normalizeCombo('LCtrl+H'));
+  assert.notEqual(normalizeCombo('Alt+H'), normalizeCombo('RAlt+H'));
+  assert.notEqual(normalizeCombo('Shift+H'), normalizeCombo('RShift+H'));
+  assert.notEqual(normalizeCombo('Win+H'), normalizeCombo('LWin+H'));
+  loadHotkeysSorted(mergedBindings({'Alt+H':'focus_left', 'lalt+h':'focus_right', 'Ctrl+J':'focus_up', 'LCtrl+J':'focus_down'}), 'Ctrl+Alt', []);
+  assert(rows.find(row => row.dataset.cmd === 'focus_left').querySelector('.hk-dup-note').textContent.length > 0);
+  assert.equal(rows.find(row => row.dataset.cmd === 'focus_up').querySelector('.hk-dup-note').textContent, '');
+  assert.deepStrictEqual(chordParts({ctrl:true, alt:true, win:true, shift:true}), ['Ctrl', 'Alt', 'Win', 'Shift']);
+});
 loadHotkeysSorted(DEFAULT_HOTKEYS, 'Ctrl+Alt', []);
 check('full defaults', () => {
   assert(!rows.some(row => row.dataset.implicit));
@@ -3818,8 +3901,13 @@ const {disabled, scroll_modifier, ...loadedBindings} = loaded;
 loadHotkeysSorted(loadedBindings, scroll_modifier, disabled);
 global.configSnapshot = payload.migrated;
 global.num = id => id === 'layout-gap' ? 37 : 0;
+setCb('cb-overview-layout', payload.migrated.overview.layout);
 const saved = readConfig();
 assert.strictEqual(saved.layout.gap, 37);
+for (const key of ['layout', 'zoom', 'backdrop_color', 'all_monitors', 'background_opacity']) {
+  assert.notStrictEqual(saved.overview[key], undefined);
+  assert.strictEqual(saved.overview[key], payload.migrated.overview[key]);
+}
 for (const id of ['cycle_width_up', 'cycle_width_down']) {
   assert.strictEqual(saved.hotkeys.disabled.filter(value => value === id).length, 1);
   assert(!Object.values(saved.hotkeys).includes(id));
@@ -3827,7 +3915,7 @@ for (const id of ['cycle_width_up', 'cycle_width_down']) {
 process.stdout.write(JSON.stringify(saved.hotkeys));
 "#;
         let migrated = crate::tests::parse_hotkey_test_config(
-            "[hotkeys]\ndisabled = [\"resize_grow\", \"resize_shrink\"]\n",
+            "[hotkeys]\ndisabled = [\"resize_grow\", \"resize_shrink\"]\n\n[overview]\nlayout = \"strip\"\nzoom = 0.35\nbackdrop_color = \"112233\"\nall_monitors = true\nbackground_opacity = 120\n",
         );
         let mut child = Command::new("node")
             .args(["-e", script])
@@ -4268,6 +4356,62 @@ for (const test of cases) {
   }
 }
 assert.deepStrictEqual(failures, []);
+{
+  const makeOpt = (value, textContent) => {
+    const classes = new Set(), attrs = {};
+    return { dataset: { value }, textContent, attrs,
+      classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) },
+      setAttribute: (k, v) => { attrs[k] = v; } };
+  };
+  const label = { textContent: '' };
+  const opts = [makeOpt('grid', 'Grid'), makeOpt('strip', 'Strip')];
+  const comboEl = { dataset: {},
+    querySelectorAll: s => s === '.combobox-option' ? opts : [],
+    querySelector: s => s === '.combobox-text' ? label : { textContent: '' } };
+  controls['cb-overview-layout'] = comboEl;
+  const assertSelected = expected => {
+    assert.strictEqual(comboEl.dataset.value, expected);
+    assert.strictEqual(label.textContent, expected === 'strip' ? 'Strip' : 'Grid');
+    for (const opt of opts) {
+      const selected = opt.dataset.value === expected;
+      assert.strictEqual(opt.classList.contains('selected'), selected);
+      assert.strictEqual(opt.attrs['aria-selected'], String(selected));
+    }
+  };
+  const hidden = { zoom: 0.35, backdrop_color: '112233', all_monitors: true, background_opacity: 120 };
+  const assertHidden = actual => {
+    for (const [key, value] of Object.entries(hidden)) {
+      assert.strictEqual(actual[key], value, 'hidden overview.' + key);
+    }
+  };
+  const withStrip = JSON.parse(JSON.stringify(payload.config));
+  withStrip.overview = { layout: 'strip', render: 'live', ...hidden };
+  init(withStrip);
+  assertSelected('strip');
+  let savedOverview = readConfig().overview;
+  assert.strictEqual(savedOverview.layout, 'strip');
+  assertHidden(savedOverview);
+  setCb('cb-overview-layout', 'grid');
+  assertSelected('grid');
+  savedOverview = readConfig().overview;
+  assert.strictEqual(savedOverview.layout, 'grid');
+  assertHidden(savedOverview);
+  const missingLayout = JSON.parse(JSON.stringify(payload.config));
+  missingLayout.overview = { render: 'live', ...hidden };
+  init(missingLayout);
+  assertSelected('grid');
+  savedOverview = readConfig().overview;
+  assert.strictEqual(savedOverview.layout, 'grid');
+  assertHidden(savedOverview);
+  const missingOverview = JSON.parse(JSON.stringify(payload.config));
+  delete missingOverview.overview;
+  init(missingOverview);
+  assertSelected('grid');
+  assert.strictEqual(readConfig().overview.layout, 'grid');
+  setCb('cb-overview-layout', 'strip');
+  assertSelected('strip');
+  assert.strictEqual(readConfig().overview.layout, 'strip');
+}
 global.setTimeout = originalTimeout; global.clearTimeout = originalClearTimeout;
 "#;
         let mut child = Command::new("node")
@@ -4375,7 +4519,7 @@ global.deleteIcon = '';
 global.loadHotkeysSorted = global.renderFailedHotkeys = global.addRuleRow = global.updateScrollLabels = () => {};
 global.readRules = global.readWorkspaceNames = global.readDisabledHotkeys = global.readWorkspaceRows = () => [];
 global.readHotkeys = () => ({});
-global.readScrollModifier = () => 'none';
+global.readScrollModifier = global.readDragModifier = () => 'none';
 global.readRowSplit = (_, fallback) => fallback;
 eval(section('function val(id)', 'function applyTrayConfig('));
 eval(section('function init(cfg)', '/* ── Delete icon'));
@@ -4656,7 +4800,11 @@ assert.deepStrictEqual(failures, []);
         assert!(SETTINGS_HTML.contains("removeWorkspaceRow"));
         assert!(SETTINGS_HTML.contains("readWorkspaceRows"));
 
-        for option in ["focus_crosses_monitors", "move_crosses_monitors"] {
+        for option in [
+            "focus_crosses_monitors",
+            "focus_wrap",
+            "move_crosses_monitors",
+        ] {
             assert!(SETTINGS_HTML.contains(&format!("id=\"behavior-{option}\"")));
             assert!(SETTINGS_HTML.contains(&format!(
                 "setChecked('behavior-{option}', cfg.behavior.{option} === true);"

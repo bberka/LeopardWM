@@ -3,11 +3,13 @@ use crate::state::*;
 use std::collections::HashMap;
 use tracing::info;
 
-fn interpolate_rect(
+pub(crate) fn interpolate_rect(
     start: leopardwm_core_layout::Rect,
     target: leopardwm_core_layout::Rect,
     progress: f64,
 ) -> leopardwm_core_layout::Rect {
+    // Position and size share one eased progress value: automatic width changes
+    // resize and move together rather than starting a separate resize animation.
     leopardwm_core_layout::Rect::new(
         start.x + ((target.x - start.x) as f64 * progress).round() as i32,
         start.y + ((target.y - start.y) as f64 * progress).round() as i32,
@@ -98,8 +100,17 @@ impl AppState {
             .as_mut()
             .is_some_and(|transition| !transition.tick(delta_ms));
         if transition_complete {
-            for wid in self.layout_transition_exit_windows_to_park() {
-                let _ = leopardwm_platform_win32::park_window_for_placement(wid);
+            let exit_windows = self.layout_transition_exit_windows_to_park();
+            let (current, _) = self.partition_managed_window_admissions(&exit_windows);
+            leopardwm_platform_win32::park_windows_for_placement(&current);
+            for &(wid, _) in &current {
+                if leopardwm_platform_win32::is_marked_placement_owner(wid)
+                    && leopardwm_platform_win32::pending_async_position(wid)
+                {
+                    self.pending_inactive_workspace_parks.insert(wid);
+                } else {
+                    self.pending_inactive_workspace_parks.remove(&wid);
+                }
             }
             self.complete_layout_transition();
             // The slide is done; cloak any settled off-workspace windows
@@ -177,7 +188,10 @@ impl AppState {
         &mut self,
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
     ) -> bool {
-        if self.reduce_motion {
+        if !self.desktop_may_animate() {
+            if self.config.layout.auto_column_width {
+                self.prepare_layout_geometry();
+            }
             return false;
         }
         let duration = self.config.animation.layout_duration_ms;
@@ -193,7 +207,10 @@ impl AppState {
         &mut self,
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
     ) -> bool {
-        if self.reduce_motion {
+        if !self.desktop_may_animate() {
+            if self.config.layout.auto_column_width {
+                self.prepare_layout_geometry();
+            }
             return false;
         }
         let duration = self.config.animation.layout_duration_ms;
@@ -215,6 +232,10 @@ impl AppState {
         duration_ms: u64,
         allow_ghosts: bool,
     ) {
+        // Finalize target geometry before ghosts capture it or interpolation begins.
+        if self.config.layout.auto_column_width {
+            self.prepare_layout_geometry();
+        }
         // Any prior ghost transition or in-flight crossfade is invalidated
         // by a new transition starting. Drops handles via Drop, uncloaks
         // sources, and tells the worker to abort the fade.
@@ -270,19 +291,21 @@ impl AppState {
             ghosted_wids,
             suppress_landing_focus_resync: false,
             defer_focus_border,
+            reorder_highlight_start: None,
         });
     }
 
     /// Workspace-switch transitions never use ghosts: windows slide offscreen
     /// or enter from offscreen, rather than the rapid visible async bursts
     /// that trigger the swap-chain bug.
+    /// Callers prepare destination geometry before constructing incoming rectangles.
     pub(crate) fn start_workspace_switch_transition(
         &mut self,
         start_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         exit_rects: std::collections::HashMap<u64, leopardwm_core_layout::Rect>,
         duration_ms: u64,
     ) {
-        if self.reduce_motion {
+        if !self.desktop_may_animate() {
             return;
         }
         self.abort_active_ghost_transition();
@@ -315,6 +338,7 @@ impl AppState {
             ghosted_wids: std::collections::HashSet::new(),
             suppress_landing_focus_resync: false,
             defer_focus_border: false,
+            reorder_highlight_start: None,
         });
     }
 
@@ -718,6 +742,20 @@ impl AppState {
         (live, ghosts)
     }
 
+    /// Whether windows on the desktop may animate now. Under the strip overview
+    /// they go straight to their final positions: only its camera moves, and a
+    /// ghost's second DWM thumbnail of a window can break the overlay's own.
+    pub(crate) fn desktop_may_animate(&self) -> bool {
+        !self.reduce_motion && self.covered_monitor.is_none()
+    }
+
+    pub(crate) fn sync_workspace_motion(&mut self) {
+        let reduce = !self.desktop_may_animate();
+        for ws in self.workspaces.values_mut().flatten() {
+            ws.set_reduce_motion(reduce);
+        }
+    }
+
     pub(crate) fn refresh_reduce_motion(&mut self) {
         let windows_animations_enabled = leopardwm_platform_win32::are_animations_enabled();
         self.windows_animations_enabled = windows_animations_enabled;
@@ -728,11 +766,7 @@ impl AppState {
         );
         if should_reduce != self.reduce_motion {
             self.reduce_motion = should_reduce;
-            for ws_vec in self.workspaces.values_mut() {
-                for ws in ws_vec.iter_mut() {
-                    ws.set_reduce_motion(should_reduce);
-                }
-            }
+            self.sync_workspace_motion();
             info!(
                 "Animations {}",
                 if should_reduce { "disabled" } else { "enabled" }

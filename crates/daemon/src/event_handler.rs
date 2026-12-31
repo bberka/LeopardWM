@@ -200,6 +200,15 @@ pub(crate) fn defer_snapback_while_settling(
     settling && recently_maximized
 }
 
+/// Preserve an applied width rule only on a newly created standalone column.
+fn protect_admitted_rule_width(workspace: &mut Workspace, hwnd: u64) {
+    if let Some((row, column, _)) = workspace.find_window_location_rc(hwnd) {
+        if workspace.columns_for_row(row)[column].len() == 1 {
+            workspace.set_manual_width_for_window(hwnd, true);
+        }
+    }
+}
+
 fn is_transient_console_host(title: &str, class_name: &str, executable: &str) -> bool {
     let title_lower = title.to_ascii_lowercase();
     class_name == "ConsoleWindowClass"
@@ -717,7 +726,13 @@ impl AppState {
             WindowEvent::MoveSizeStart(hwnd, capture) => self.on_move_size_start(hwnd, capture),
             WindowEvent::MoveSizeEnd(hwnd) => self.on_move_size_end(hwnd),
             WindowEvent::ModifierDragEnd(hwnd, Some(drop)) => {
-                self.finish_window_drag(hwnd, Some(drop));
+                if self.overview_open {
+                    self.cancel_modifier_drag(hwnd);
+                } else if self.active_drag_is_modifier
+                    || self.drag_state.as_ref().is_none_or(|d| d.hwnd != hwnd)
+                {
+                    self.finish_window_drag(hwnd, Some(drop));
+                }
             }
             WindowEvent::ModifierDragEnd(hwnd, None) => self.cancel_modifier_drag(hwnd),
             WindowEvent::MovedOrResized(hwnd) => {
@@ -1000,6 +1015,31 @@ impl AppState {
         }
     }
 
+    fn admission_column_width_policy(
+        &mut self,
+        hwnd: u64,
+        kind: AdmissionKind,
+        has_rule_width: bool,
+    ) -> (Option<i32>, bool) {
+        let manual = self
+            .hidden_column_widths
+            .get(&hwnd)
+            .is_some_and(|entry| entry.manual_width);
+        let remembered = if kind == AdmissionKind::ExplicitReadmit {
+            None
+        } else {
+            self.take_remembered_column_width(hwnd)
+        };
+        (
+            remembered,
+            if remembered.is_some() {
+                manual
+            } else {
+                has_rule_width
+            },
+        )
+    }
+
     /// Changed titles or block reasons get a fresh notification; identical records
     /// stay deduped until management becomes possible or the window departs.
     pub(crate) fn note_elevation_block(
@@ -1104,16 +1144,23 @@ impl AppState {
 
     /// Re-assert the fullscreen window `fs_wid` as the focused and foreground
     /// window, after something tried to put another window in front of it (a new
-    /// window opening, or a window self-activating behind it). The Win32 raise is
-    /// always attempted (the visual fix); internal focus and the IPC broadcast
-    /// follow only if the window is still in a workspace. The border stays hidden:
-    /// monocle fullscreen has no focus ring, matching `focus_in_fullscreen`.
+    /// window opening, or a window self-activating behind it). Responsive targets
+    /// are raised; unresponsive ones are deferred until they answer again.
+    /// Internal focus and the IPC broadcast follow only if the window is still
+    /// in a workspace. The border stays hidden: monocle fullscreen has no focus
+    /// ring, matching `focus_in_fullscreen`.
     fn reassert_fullscreen_focus(&mut self, fs_wid: u64) {
-        if let Err(e) = leopardwm_platform_win32::set_foreground_window(fs_wid) {
-            debug!(
-                "Could not raise fullscreen window {} to the top: {:?}",
-                fs_wid, e
-            );
+        if !self.strip_keeps_foreground() {
+            match leopardwm_platform_win32::set_foreground_window_detailed(fs_wid) {
+                Ok(outcome) => self.record_foreground_outcome(fs_wid, outcome, false),
+                Err(e) => {
+                    self.pending_unresponsive_focus = None;
+                    debug!(
+                        "Could not raise fullscreen window {} to the top: {:?}",
+                        fs_wid, e
+                    );
+                }
+            }
         }
         if let Some((mid, widx)) = self.find_window_workspace(fs_wid) {
             let refocused = self
@@ -1571,11 +1618,8 @@ impl AppState {
 
             // Automatic re-admission preserves the hidden window's width; explicit
             // readmission instead reapplies the rule's viewport fraction.
-            let remembered_width = if kind == AdmissionKind::ExplicitReadmit {
-                None
-            } else {
-                self.take_remembered_column_width(hwnd)
-            };
+            let (remembered_width, protected_width) =
+                self.admission_column_width_policy(hwnd, kind, rule_column_width.is_some());
             let take_workspace_focus = if recreated_slot.is_some() {
                 self.config.behavior.focus_new_windows && !opens_in_background
             } else {
@@ -1620,6 +1664,11 @@ impl AppState {
                             recreated_slot.as_ref(),
                             viewport_width,
                         );
+                        // A width rule only applies when admission created a column.
+                        // Joining an existing stack must not change its width policy.
+                        if result.is_some() && protected_width && recreated_slot.is_none() {
+                            protect_admitted_rule_width(workspace, hwnd);
+                        }
                         if result.is_some()
                             && recreated_slot.is_none()
                             && (rule_maximized || native_maximized_at_admission)
@@ -1698,9 +1747,11 @@ impl AppState {
                         info!("Window {} rejoined its pre-sleep column or tab on monitor {} workspace {}", hwnd, monitor_id, target_idx + 1);
                     }
                     if opens_in_background {
-                        #[cfg(not(test))]
                         if !self.paused {
-                            let _ = leopardwm_platform_win32::move_window_offscreen(hwnd);
+                            self.park_inactive_workspace_windows_with_cache(
+                                &[hwnd],
+                                &mut std::collections::HashMap::new(),
+                            );
                         }
                         self.sync_inactive_workspace_taskbar_button(hwnd);
                     }
@@ -1913,6 +1964,17 @@ impl AppState {
             self.pending_workspace_switch_focus = None;
         }
 
+        let hidden_manual_width = self
+            .workspaces
+            .values()
+            .flatten()
+            .any(|workspace| workspace.manual_width_for_window(hwnd))
+            || self.drag_state.as_ref().is_some_and(|drag| {
+                drag.hwnd == hwnd
+                    && drag.is_tiled
+                    && drag.removed_from_source
+                    && drag.source_manual_width
+            });
         let matching_drag = self.drag_state.as_ref().filter(|d| d.hwnd == hwnd);
         let drag_source = matching_drag.map(|d| (d.source_monitor, d.source_workspace_idx));
         let detached_width = matching_drag
@@ -2073,6 +2135,7 @@ impl AppState {
                     self.hidden_column_widths.insert(
                         hwnd,
                         HiddenColumnWidth {
+                            manual_width: hidden_manual_width,
                             hidden_at: std::time::Instant::now(),
                             width: w,
                             managed_token: self
@@ -2091,6 +2154,7 @@ impl AppState {
                     self.hidden_column_widths.insert(
                         hwnd,
                         HiddenColumnWidth {
+                            manual_width: hidden_manual_width,
                             hidden_at: std::time::Instant::now(),
                             width,
                             managed_token: self
@@ -2199,11 +2263,14 @@ impl AppState {
             };
         };
         // During an Overview reveal the placeholder holds foreground for the
-        // selected tile. It is not a replacement that can take over on close.
+        // selected tile, and the open strip overview holds it for the focused
+        // window. Neither is a replacement that can take over on close.
         let foreground = foreground.filter(|&id| {
-            self.focus_placeholder
-                .as_ref()
-                .is_none_or(|placeholder| placeholder.window_id() != id)
+            self.open_strip.is_none()
+                && self
+                    .focus_placeholder
+                    .as_ref()
+                    .is_none_or(|placeholder| placeholder.window_id() != id)
         });
         // Foreground evidence naming this HWND is the live replacement, not the
         // window that just left. Do not recover onto another managed window,
@@ -2302,6 +2369,7 @@ impl AppState {
             return false;
         }
         let tiled_width = self.tiled_column_width(from_mid, from_widx, hwnd);
+        let manual_width = self.workspaces[&from_mid][from_widx].manual_width_for_window(hwnd);
         let snapshot = self.snapshot_layout();
         self.ensure_workspace_exists(to_mid, to_widx);
         let removed = self
@@ -2318,7 +2386,13 @@ impl AppState {
             .workspaces
             .get_mut(&to_mid)
             .and_then(|v| v.get_mut(to_widx))
-            .is_some_and(|ws| ws.insert_window(hwnd, tiled_width).is_ok());
+            .is_some_and(|ws| {
+                let inserted = ws.insert_window(hwnd, tiled_width).is_ok();
+                if inserted {
+                    ws.set_manual_width_for_window(hwnd, manual_width);
+                }
+                inserted
+            });
         if !inserted {
             if let Some(ws) = self
                 .workspaces
@@ -2326,6 +2400,7 @@ impl AppState {
                 .and_then(|v| v.get_mut(from_widx))
             {
                 let _ = ws.insert_window(hwnd, tiled_width);
+                ws.set_manual_width_for_window(hwnd, manual_width);
             }
             return false;
         }
@@ -2353,8 +2428,14 @@ impl AppState {
         self.move_origins.remove(&hwnd);
         self.focused_monitor = to_mid;
         self.previous_focused_hwnd = Some(hwnd);
-        if let Err(e) = leopardwm_platform_win32::set_foreground_window(hwnd) {
-            debug!("Could not foreground pulled window {}: {:?}", hwnd, e);
+        if !self.strip_keeps_foreground() {
+            match leopardwm_platform_win32::set_foreground_window_detailed(hwnd) {
+                Ok(outcome) => self.record_foreground_outcome(hwnd, outcome, false),
+                Err(e) => {
+                    self.pending_unresponsive_focus = None;
+                    debug!("Could not foreground pulled window {}: {:?}", hwnd, e);
+                }
+            }
         }
         self.start_layout_transition(snapshot);
         if let Err(e) = self.apply_layout() {
@@ -2392,15 +2473,19 @@ impl AppState {
         self.pending_sticky_refocus = None;
         self.cancel_drag_for_workspace_switch();
         self.pending_drag_hint = Some(crate::state::DragHintAction::Hide);
-        if let Some(ref transition) = self.layout_transition {
-            for wid in transition.exit_rects.keys() {
-                if !self.is_application_fullscreen(*wid) {
-                    #[cfg(not(test))]
-                    if !self.paused {
-                        let _ = leopardwm_platform_win32::move_window_offscreen(*wid);
-                    }
-                }
-            }
+        let mut park_owner_answers = std::collections::HashMap::new();
+        if !self.paused {
+            let interrupted_exits: Vec<u64> = self
+                .layout_transition
+                .as_ref()
+                .into_iter()
+                .flat_map(|transition| transition.exit_rects.keys().copied())
+                .filter(|wid| !self.is_application_fullscreen(*wid))
+                .collect();
+            self.park_inactive_workspace_windows_with_cache(
+                &interrupted_exits,
+                &mut park_owner_answers,
+            );
         }
         // See the explicit-switch path: a replacement slide must carry the
         // deferred border instead of painting it on the way out.
@@ -2421,17 +2506,9 @@ impl AppState {
         old_placements.retain(|p| !self.is_application_fullscreen(p.window_id));
 
         self.set_active_workspace_with_history(monitor_id, ws_idx);
+        self.clear_pending_inactive_parks_for_workspace(monitor_id, ws_idx);
         self.rehome_sticky_windows();
-        let viewport_width = self.viewport_width_for(monitor_id);
-        if let Some(workspace) = self
-            .workspaces
-            .get_mut(&monitor_id)
-            .and_then(|v| v.get_mut(ws_idx))
-        {
-            workspace.commit_pending_min_size_clears();
-            workspace.reconcile_scroll_bounds(viewport_width);
-        }
-
+        self.prepare_workspace_geometry(monitor_id, ws_idx);
         let mut new_placements = self.workspace_placements(monitor_id, ws_idx);
         let sticky_followers = self.sticky_followers();
         old_placements.retain(|p| !sticky_followers.contains(&p.window_id));
@@ -2484,14 +2561,19 @@ impl AppState {
         // reduced, otherwise hide the leaving windows immediately so they
         // don't linger as ghosts (reduce_motion skips the transition that
         // would otherwise move them off-screen).
-        let animating = !start_rects.is_empty() && !self.reduce_motion;
-        for placement in &old_placements {
-            if !animating || placement.visibility != leopardwm_core_layout::Visibility::Visible {
-                #[cfg(not(test))]
-                if !self.paused {
-                    let _ = leopardwm_platform_win32::move_window_offscreen(placement.window_id);
-                }
-            }
+        let animating = !start_rects.is_empty() && self.desktop_may_animate();
+        if !self.paused {
+            let leaving_to_park: Vec<u64> = old_placements
+                .iter()
+                .filter(|placement| {
+                    !animating || placement.visibility != leopardwm_core_layout::Visibility::Visible
+                })
+                .map(|placement| placement.window_id)
+                .collect();
+            self.park_inactive_workspace_windows_with_cache(
+                &leaving_to_park,
+                &mut park_owner_answers,
+            );
         }
         if animating {
             let duration = self.config.animation.workspace_switch_duration_ms;
@@ -2576,6 +2658,9 @@ impl AppState {
     /// Also release live hidden unmanaged foregrounds and transient console hosts,
     /// so their exit cannot return focus to a parked window and switch back.
     pub(crate) fn release_parked_foreground(&mut self) {
+        if self.strip_keeps_foreground() {
+            return;
+        }
         #[cfg(test)]
         let foreground = self.injected_foreground_hwnd.flatten();
         #[cfg(not(test))]
@@ -2609,6 +2694,12 @@ impl AppState {
             }
         };
 
+        self.hand_foreground_to_placeholder(hwnd, reason);
+    }
+
+    /// `hwnd` must hold the foreground now. Returns true when this call
+    /// transferred foreground to the placeholder.
+    pub(crate) fn hand_foreground_to_placeholder(&mut self, hwnd: u64, reason: &str) -> bool {
         info!(
             "Attempting foreground handoff for window {} to the focus placeholder: {}",
             hwnd, reason
@@ -2618,30 +2709,39 @@ impl AppState {
             .get(&self.focused_monitor)
             .map(|monitor| monitor.work_area);
         #[cfg(test)]
-        if let Some(work_area) = work_area {
-            self.foreground_release_requests.push((hwnd, work_area));
+        {
+            if let Some(work_area) = work_area {
+                self.foreground_release_requests.push((hwnd, work_area));
+            }
+            self.focus_placeholder.is_some()
         }
         #[cfg(not(test))]
         if let (Some(placeholder), Some(work_area)) = (self.focus_placeholder.as_ref(), work_area) {
             match placeholder.release_foreground(hwnd, work_area) {
-                Ok(true) => info!(
-                    "Released foreground window {} to the focus placeholder",
-                    hwnd
-                ),
-                Ok(false) => warn!(
-                    "Windows refused foreground handoff for window {} to the focus placeholder",
-                    hwnd
-                ),
-                Err(error) => warn!(
-                    "Could not release foreground window {} to the focus placeholder: {:?}",
-                    hwnd, error
-                ),
+                Ok(true) => {
+                    info!(
+                        "Released foreground window {} to the focus placeholder",
+                        hwnd
+                    );
+                    true
+                }
+                Ok(false) => false,
+                Err(error) => {
+                    warn!(
+                        "Could not release foreground window {} to the focus placeholder: {:?}",
+                        hwnd, error
+                    );
+                    false
+                }
             }
+        } else {
+            false
         }
     }
 
     /// Reconcile tab strips directly: an active transition defers apply_layout.
     pub(crate) fn clear_logical_focus_for_empty_selection(&mut self) {
+        self.pending_unresponsive_focus = None;
         self.release_parked_foreground_for_empty_selection();
         self.previous_focused_hwnd = None;
         self.hide_border();
@@ -2831,8 +2931,76 @@ impl AppState {
         });
     }
 
+    pub(crate) fn retry_pending_unresponsive_focus(&mut self) -> bool {
+        if self.strip_keeps_foreground() {
+            return false;
+        }
+        if self
+            .pending_unresponsive_focus
+            .is_some_and(|p| leopardwm_platform_win32::is_placement_cloaked(p.window_id))
+        {
+            return false;
+        }
+        self.retry_pending_unresponsive_focus_with(
+            leopardwm_platform_win32::get_foreground_window,
+            |hwnd| leopardwm_platform_win32::window_answers_within(hwnd, 5),
+            |state, hwnd| state.focus_window_or_release_foreground(hwnd, true, Some(false)),
+        )
+    }
+
+    pub(crate) fn retry_pending_unresponsive_focus_with(
+        &mut self,
+        mut current_foreground: impl FnMut() -> Option<u64>,
+        answers: impl FnOnce(u64) -> bool,
+        focus: impl FnOnce(&mut Self, u64),
+    ) -> bool {
+        let Some(pending) = self.pending_unresponsive_focus else {
+            return false;
+        };
+        let still_wanted = if pending.scratchpad_summon {
+            self.scratchpad
+                .is_some_and(|pad| pad.shown && pad.window_id == pending.window_id)
+        } else {
+            self.previous_focused_hwnd == Some(pending.window_id)
+                && self.find_window_workspace(pending.window_id)
+                    == Some((
+                        self.focused_monitor,
+                        self.active_workspace_idx(self.focused_monitor),
+                    ))
+        };
+        let lifetime_ok = self
+            .managed_lifetime_tokens
+            .get(&pending.window_id)
+            .copied()
+            == pending.token
+            && !self.lifetime_replaced_since(pending.window_id, pending.token);
+        if !still_wanted || !lifetime_ok {
+            self.pending_unresponsive_focus = None;
+            return false;
+        }
+        let fg_ok = |fg| fg != Some(pending.window_id) && fg == pending.observed_foreground;
+        if !fg_ok(current_foreground()) {
+            self.pending_unresponsive_focus = None;
+            return false;
+        }
+        if !answers(pending.probe_hwnd) {
+            return false;
+        }
+        if !fg_ok(current_foreground()) {
+            self.pending_unresponsive_focus = None;
+            return false;
+        }
+        self.pending_unresponsive_focus = None;
+        focus(self, pending.window_id);
+        true
+    }
+
     fn on_window_focused(&mut self, hwnd: u64, event_time_ms: u32) {
         self.schedule_minimize_on_blur(hwnd);
+        if self.strip_ignores_focus_of(hwnd) {
+            debug!("Ignoring focus of {} under the strip overview", hwnd);
+            return;
+        }
         let skip_reveal = self
             .left_insert_focus_reveal_guards
             .remove(&hwnd)
@@ -2848,6 +3016,7 @@ impl AppState {
         // feedback loops where sync_foreground_window triggers another
         // EVENT_SYSTEM_FOREGROUND for the same window.
         if self.previous_focused_hwnd == Some(hwnd) {
+            self.pending_unresponsive_focus = None;
             return;
         }
 
@@ -3095,6 +3264,7 @@ impl AppState {
             // Track the OS-foreground window — including floating windows —
             // so that ToggleFloating can reliably detect and unfloat the
             // currently focused floating window.
+            self.pending_unresponsive_focus = None;
             self.previous_focused_hwnd = Some(hwnd);
             self.last_focus_change_at = Some(now);
             self.broadcast_focused_window_if_changed(monitor_id as i64, Some(hwnd));
@@ -3104,6 +3274,9 @@ impl AppState {
     }
 
     fn on_unmanaged_window_focused(&mut self, hwnd: u64) {
+        if self.focus_placeholder.as_ref().map(|p| p.window_id()) != Some(hwnd) {
+            self.pending_unresponsive_focus = None;
+        }
         if matches!(
             self.temporary_ignore_gate(hwnd),
             crate::temporary_ignore::IgnoreGate::Block
@@ -3568,6 +3741,10 @@ impl AppState {
         hwnd: u64,
         start_capture: Option<leopardwm_platform_win32::MoveStartCapture>,
     ) {
+        let is_modifier_drag = start_capture.is_some_and(|c| c.modifier_drag);
+        if self.overview_open && is_modifier_drag {
+            return;
+        }
         debug!("User started dragging/resizing window {}", hwnd);
 
         // Distinguish resize (border drag) from move (title bar drag).
@@ -3644,6 +3821,17 @@ impl AppState {
             )
         };
         self.last_drag_reorder_x = None;
+        let source_single_column_manual = is_tiled
+            && self
+                .workspaces
+                .get(&source_monitor)
+                .and_then(|workspaces| workspaces.get(source_ws_idx))
+                .is_some_and(|workspace| workspace.single_column_is_manual(source_row, col_idx));
+        let source_manual_width = self
+            .workspaces
+            .get(&source_monitor)
+            .and_then(|v| v.get(source_ws_idx))
+            .is_some_and(|ws| ws.manual_width_for_window(hwnd));
         self.drag_state = Some(DragState {
             hwnd,
             is_tiled,
@@ -3665,10 +3853,13 @@ impl AppState {
             source_column_snapshot: None,
             source_fallback_tab: None,
             source_maximized_column: None,
+            source_single_column_manual,
             source_left_neighbor: None,
             source_column_width,
+            source_manual_width,
             reorder_highlight_active: false,
         });
+        self.active_drag_is_modifier = is_modifier_drag;
         if !self.paused && self.find_window_workspace(hwnd).is_some() {
             if let Some(capture) = start_capture {
                 leopardwm_platform_win32::arm_drag_float(hwnd, capture.generation);
@@ -3685,15 +3876,21 @@ impl AppState {
         leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, true);
     }
 
-    fn cancel_modifier_drag(&mut self, hwnd: u64) {
-        leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
-        if self
+    pub(crate) fn cancel_modifier_drag(&mut self, hwnd: u64) {
+        let matching = self
             .drag_state
             .as_ref()
-            .is_none_or(|drag| drag.hwnd != hwnd)
-        {
+            .is_some_and(|drag| drag.hwnd == hwnd);
+        if matching && !self.active_drag_is_modifier {
             return;
         }
+        if leopardwm_platform_win32::is_valid_window(hwnd) {
+            leopardwm_platform_win32::set_dwm_transitions_disabled(hwnd, false);
+        }
+        if !matching {
+            return;
+        }
+        self.active_drag_is_modifier = false;
         leopardwm_platform_win32::disarm_drag_float();
         let drag = self.drag_state.take().unwrap();
         self.pending_drag_hint = Some(DragHintAction::Hide);
@@ -3904,9 +4101,9 @@ impl AppState {
                 drag.start_visible_rect
                     .zip(end_visible_rect)
                     .is_some_and(|(start, end)| start != end)
-                    && drag.preview_reorders.is_some_and(|reorders| {
-                        reorders != self.config.behavior.plain_drag_action.reorders(shift_held)
-                    })
+                    && drag
+                        .preview_reorders
+                        .is_some_and(|reorders| reorders != self.drag_reorders(shift_held))
                     && !self.managed_lifetime_replaced(hwnd)
                     && preview_monitor == drag.source_monitor
                     && self
@@ -3921,8 +4118,7 @@ impl AppState {
                         })
                         .is_some_and(|workspace| {
                             let viewport = self.layout_viewport(drag.source_monitor);
-                            let row = if self.config.behavior.plain_drag_action.reorders(shift_held)
-                            {
+                            let row = if self.drag_reorders(shift_held) {
                                 crate::drag::target_row_for_cursor(workspace, viewport, cursor.1)
                             } else {
                                 self.merge_target_row_for_cursor(
@@ -3969,18 +4165,17 @@ impl AppState {
                         if row != drag.source_row {
                             return None;
                         }
-                        let placeholder_before_source =
-                            self.config.behavior.plain_drag_action.reorders(shift_held)
-                                && drag.preview_mode == crate::state::DragPreviewMode::Body
-                                && workspace
-                                    .find_window_location_rc(crate::state::DRAG_PLACEHOLDER_HWND)
-                                    .is_some_and(|(placeholder_row, placeholder_col, _)| {
-                                        placeholder_row == row
-                                            && placeholder_col < column
-                                            && workspace.rows()[row]
-                                                .column(placeholder_col)
-                                                .is_some_and(|col| col.len() == 1)
-                                    });
+                        let placeholder_before_source = self.drag_reorders(shift_held)
+                            && drag.preview_mode == crate::state::DragPreviewMode::Body
+                            && workspace
+                                .find_window_location_rc(crate::state::DRAG_PLACEHOLDER_HWND)
+                                .is_some_and(|(placeholder_row, placeholder_col, _)| {
+                                    placeholder_row == row
+                                        && placeholder_col < column
+                                        && workspace.rows()[row]
+                                            .column(placeholder_col)
+                                            .is_some_and(|col| col.len() == 1)
+                                });
                         Some(column - usize::from(placeholder_before_source))
                     });
                 if let Some(column) = column {
@@ -3995,14 +4190,7 @@ impl AppState {
         }
         let drag = self.drag_state.take().unwrap();
         self.pending_drag_hint = Some(DragHintAction::Hide);
-        self.finalize_tiled_drop(
-            hwnd,
-            &drag,
-            target_monitor,
-            rect,
-            shift_held,
-            Some(cursor),
-        );
+        self.finalize_tiled_drop(hwnd, &drag, target_monitor, rect, shift_held, Some(cursor));
     }
 
     pub(crate) fn finalize_tiled_drop(
@@ -4014,7 +4202,7 @@ impl AppState {
         shift_held: bool,
         cursor: Option<(i32, i32)>,
     ) {
-        if self.config.behavior.plain_drag_action.reorders(shift_held) {
+        if self.drag_reorders(shift_held) {
             self.finalize_shift_drag(drag, target_monitor, rect, cursor);
         } else {
             self.finalize_drag_merge(hwnd, drag, target_monitor, rect, cursor);
@@ -4159,9 +4347,11 @@ impl AppState {
                 }
             }
             ApplicationFullscreenExitRoute::InactivePark => {
-                #[cfg(not(test))]
                 if !self.paused {
-                    let _ = leopardwm_platform_win32::move_window_offscreen(hwnd);
+                    self.park_inactive_workspace_windows_with_cache(
+                        &[hwnd],
+                        &mut std::collections::HashMap::new(),
+                    );
                 }
                 self.sync_inactive_workspace_taskbar_button(hwnd);
             }
@@ -4536,12 +4726,6 @@ impl AppState {
             return;
         }
         if self.update_active_drag(hwnd) {
-            return;
-        }
-        // Modifier-drag calls SetWindowPos from a worker thread; a location
-        // change can arrive before MoveSizeStart is processed by the daemon.
-        // Never snap back while the modifier drag is still active.
-        if leopardwm_platform_win32::is_modifier_drag_active(hwnd) {
             return;
         }
         if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {
@@ -5033,13 +5217,14 @@ impl AppState {
                 if free_resize {
                     ws.preview_resize_free(hwnd, visible_rect.width, visible_rect.height, work_area)
                 } else {
-                    ws.preview_resize_snap(
+                    ws.preview_resize_snap_with_auto_width(
                         hwnd,
                         visible_rect.width,
                         visible_rect.height,
                         &width_presets,
                         &height_presets,
                         work_area,
+                        self.config.layout.auto_column_width,
                     )
                 }
             });
@@ -5132,13 +5317,14 @@ impl AppState {
                         leopardwm_core_layout::Rect::new(0, 0, viewport_width, viewport_height),
                     );
                 } else {
-                    ws.resize_snap(
+                    ws.resize_snap_with_auto_width(
                         hwnd,
                         visible_rect.width,
                         visible_rect.height,
                         &width_presets,
                         &height_presets,
                         leopardwm_core_layout::Rect::new(0, 0, viewport_width, viewport_height),
+                        self.config.layout.auto_column_width,
                     );
                 }
 
@@ -5182,7 +5368,9 @@ impl AppState {
     }
 
     fn apply_focus_follows_mouse_inner(&mut self, hwnd: u64, hover_id: Option<u64>) -> bool {
-        if leopardwm_platform_win32::focus_placeholder::is_focus_placeholder(hwnd) {
+        if leopardwm_platform_win32::focus_placeholder::is_focus_placeholder(hwnd)
+            || self.open_strip.is_some()
+        {
             return false;
         }
         if let Some((monitor_id, ws_idx)) = self.find_window_workspace(hwnd) {
@@ -5242,7 +5430,20 @@ impl AppState {
                     // with real running windows and lag the user's mouse / steal
                     // focus via AttachThreadInput.
                     #[cfg(not(test))]
-                    let _ = leopardwm_platform_win32::set_foreground_window(hwnd);
+                    match leopardwm_platform_win32::set_foreground_window_detailed(hwnd) {
+                        Ok(outcome) => self.record_foreground_outcome(hwnd, outcome, false),
+                        Err(e) => {
+                            self.pending_unresponsive_focus = None;
+                            debug!(
+                                "Focus-follows-mouse: could not foreground floating window {}: {:?}",
+                                hwnd, e
+                            );
+                        }
+                    }
+                    #[cfg(test)]
+                    {
+                        self.pending_unresponsive_focus = None;
+                    }
                     debug!(
                         "Focus-follows-mouse: focused floating window {} on monitor {}",
                         hwnd, monitor_id
@@ -5318,6 +5519,39 @@ impl AppState {
             monitor_id, active_ws_empty, foreground_is_managed_here
         );
         true
+    }
+}
+
+#[cfg(test)]
+mod auto_width_switch_tests {
+    #[test]
+    fn auto_width_focus_follow_switch_prepares_incoming_geometry() {
+        let mut state = crate::tests::auto_width_destination_test_state();
+        state.follow_workspace_without_stealing_focus(1, 1, None);
+        crate::tests::assert_auto_width_incoming_geometry(&state);
+    }
+
+    #[test]
+    fn auto_and_fill_focus_follow_switch_prepares_incoming_geometry_for_motion_modes() {
+        for reduce_motion in [false, true] {
+            let mut state = crate::tests::auto_width_destination_test_state();
+            state.config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+            state.config.layout.single_column_full_width = true;
+            state.reduce_motion = reduce_motion;
+            let viewport = state.layout_viewport(1);
+            state.workspaces.get_mut(&1).unwrap()[1].set_single_column_full_width(true);
+            state.follow_workspace_without_stealing_focus(1, 1, None);
+            let ws = &state.workspaces[&1][1];
+            assert_eq!(ws.columns()[0].width(), 400);
+            let target = ws.compute_placements_animated(viewport)[0].rect;
+            assert_eq!(target.width, ws.visible_width(viewport.width));
+            if reduce_motion {
+                assert!(state.layout_transition.is_none());
+            } else {
+                let start = state.layout_transition.as_ref().unwrap().start_rects[&0];
+                assert_eq!((start.x, start.width), (target.x, target.width));
+            }
+        }
     }
 }
 
@@ -5758,7 +5992,9 @@ mod failed_drop_lookup_tests {
             source_column_snapshot: None,
             source_fallback_tab: None,
             source_maximized_column: None,
+            source_single_column_manual: false,
             source_left_neighbor: None,
+            source_manual_width: false,
             reorder_highlight_active: false,
         });
         state
@@ -5986,6 +6222,7 @@ mod failed_drop_lookup_tests {
         let rows = state.focused_workspace().unwrap().row_rects(viewport);
         let midpoint = (rows[0].y + rows[0].height + rows[1].y) / 2;
         let x = viewport.x + 50;
+        let target_window = crate::tests::VisibleTabTarget::new();
         let (tx, _rx) = std::sync::mpsc::channel();
         let strip = TabStripOverlay::new(tx).unwrap();
         strip.show_overlay_rect(
@@ -6002,6 +6239,7 @@ mod failed_drop_lookup_tests {
             0,
             1.25,
             TabCloseAction::default(),
+            target_window.id(),
         );
         let strip_cursor = (x + 10, midpoint - 1);
         assert_eq!(
@@ -6115,6 +6353,7 @@ mod failed_drop_lookup_tests {
         let last = TestWindow::new();
         let target = TestWindow::new();
         let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
+        state.active_drag_is_modifier = true;
         state.config.behavior.plain_drag_action = crate::config::DragAction::Merge;
         state
             .focused_workspace_mut()
@@ -6150,6 +6389,7 @@ mod failed_drop_lookup_tests {
         let last = TestWindow::new();
         let target = TestWindow::new();
         let mut state = state_after_preview(dragged.id(), [first.id(), last.id()], target.id());
+        state.active_drag_is_modifier = true;
         state.handle_window_event(WindowEvent::ModifierDragEnd(dragged.id(), None));
         let ws = state.focused_workspace().unwrap();
         assert!(state.drag_state.is_none());
@@ -6208,6 +6448,422 @@ mod failed_drop_lookup_tests {
             ws.columns()[0].height_weights(),
             expected_weights.as_slice()
         );
+    }
+
+    #[test]
+    fn stale_modifier_end_restores_dwm_without_touching_native_drag() {
+        if crate::tests::run_in_placement_test_process(
+            "event_handler::failed_drop_lookup_tests::stale_modifier_end_restores_dwm_without_touching_native_drag",
+        ) {
+            return;
+        }
+        let _desktop = crate::tests::display_change_regression::FixtureDesktop::enter();
+        let dwm_ops = || -> u64 {
+            leopardwm_platform_win32::window_ops::snapshot()
+                .sites
+                .iter()
+                .filter(|s| s.site == "placement::set_dwm_transitions_disabled")
+                .map(|s| s.counters.raw_api_calls + s.counters.cross_process_msgs)
+                .sum()
+        };
+        let dragged = TestWindow::new();
+        let hwnd = dragged.id();
+        let mut state = modifier_drag_state();
+        state
+            .focused_workspace_mut()
+            .unwrap()
+            .insert_window(hwnd, Some(600))
+            .unwrap();
+        let drop_info = Some(ModifierDragDrop {
+            rect: Rect::new(0, 0, 400, 300),
+            cursor: (20, 20),
+            shift_held: false,
+        });
+
+        // After a workspace switch takes drag_state, ModifierDragEnd(None)
+        // still restores DWM transitions.
+        start_modifier_drag(&mut state, hwnd);
+        state.cancel_drag_for_workspace_switch();
+        assert!(state.drag_state.is_none());
+        let before = dwm_ops();
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, None));
+        assert!(dwm_ops() > before);
+
+        // During overview, ModifierDragEnd(Some) with no active drag_state
+        // also restores DWM transitions.
+        state.overview_open = true;
+        let before = dwm_ops();
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, drop_info));
+        assert!(dwm_ops() > before);
+
+        // An active native drag on the same HWND is never touched by either
+        // stale ModifierDragEnd variant (in or out of overview).
+        state.overview_open = false;
+        state.handle_window_event(WindowEvent::MoveSizeStart(hwnd, None));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(hwnd));
+        let before = dwm_ops();
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, None));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(hwnd));
+        assert_eq!(dwm_ops(), before);
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, drop_info));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(hwnd));
+        assert_eq!(dwm_ops(), before);
+        state.overview_open = true;
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, drop_info));
+        assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(hwnd));
+        assert_eq!(dwm_ops(), before);
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Release {
+        Drop,
+        ShiftDrop,
+        Cancel,
+    }
+
+    fn modifier_drag_state() -> AppState {
+        let monitor = MonitorInfo {
+            monitor_path: None,
+            id: 1,
+            rect: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            is_primary: true,
+            device_name: "DISPLAY1".to_string(),
+            scale_factor: 1.0,
+        };
+        let mut config = config::Config::default();
+        config.behavior.plain_drag_action = crate::config::DragAction::Merge;
+        let mut state = AppState::new_with_config(config, vec![monitor]);
+        state.reduce_motion = true;
+        state.paused = false;
+        state.injected_apply_placements_behavior =
+            Some(TestApplyPlacementsBehavior::SleepAndSucceed(Duration::ZERO));
+        state
+    }
+
+    fn start_modifier_drag(state: &mut AppState, hwnd: u64) {
+        state.handle_window_event(WindowEvent::MoveSizeStart(
+            hwnd,
+            Some(leopardwm_platform_win32::MoveStartCapture {
+                rect: Rect::new(0, 0, 200, 100),
+                generation: 1,
+                modifier_drag: true,
+            }),
+        ));
+        assert_eq!(state.drag_state.as_ref().map(|drag| drag.hwnd), Some(hwnd));
+    }
+
+    fn release_modifier_drag(state: &mut AppState, hwnd: u64, cursor: (i32, i32), how: Release) {
+        let drop = (how != Release::Cancel).then(|| ModifierDragDrop {
+            rect: Rect::new(cursor.0 - 100, cursor.1 - 50, 200, 100),
+            cursor,
+            shift_held: how == Release::ShiftDrop,
+        });
+        state.handle_window_event(WindowEvent::ModifierDragEnd(hwnd, drop));
+        assert!(state.drag_state.is_none());
+        assert!(!state
+            .focused_workspace()
+            .unwrap()
+            .contains_window(DRAG_PLACEHOLDER_HWND));
+    }
+
+    fn row_columns(state: &AppState, row: usize) -> Vec<Vec<u64>> {
+        state
+            .focused_workspace()
+            .unwrap()
+            .columns_for_row(row)
+            .iter()
+            .map(|column| column.windows().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn modifier_drag_from_stacked_and_tabbed_columns_previews_drops_and_cancels() {
+        for tabbed in [false, true] {
+            for how in [Release::Drop, Release::ShiftDrop, Release::Cancel] {
+                let dragged = TestWindow::new();
+                let peer = TestWindow::new();
+                let target = TestWindow::new();
+                let (dragged, peer, target) = (dragged.id(), peer.id(), target.id());
+                // Kept alive for the whole case: the daemon validates handles.
+                let mut state = modifier_drag_state();
+                let ws = state.focused_workspace_mut().unwrap();
+                ws.insert_window(dragged, Some(600)).unwrap();
+                ws.insert_window_in_column(peer, 0).unwrap();
+                ws.insert_window(target, Some(600)).unwrap();
+                if tabbed {
+                    ws.columns_mut()[0].set_tabbed(0);
+                }
+                ws.focus_window(dragged).unwrap();
+                state.apply_layout().unwrap();
+                let slot = state.snapshot_layout()[&target];
+                let cursor = (slot.x + slot.width * 3 / 4, slot.y + slot.height - 20);
+
+                start_modifier_drag(&mut state, dragged);
+                state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, false);
+                assert!(state
+                    .focused_workspace()
+                    .unwrap()
+                    .contains_window(DRAG_PLACEHOLDER_HWND));
+                release_modifier_drag(&mut state, dragged, cursor, how);
+
+                let expected = match how {
+                    Release::Drop => vec![vec![peer], vec![target, dragged]],
+                    Release::ShiftDrop => vec![vec![target], vec![dragged, peer]],
+                    Release::Cancel => vec![vec![dragged, peer], vec![target]],
+                };
+                assert_eq!(row_columns(&state, 0), expected, "{tabbed} {how:?}");
+                if how != Release::Drop {
+                    let ws = state.focused_workspace().unwrap();
+                    let (_, column, _) = ws.find_window_location_rc(dragged).unwrap();
+                    let column = &ws.columns()[column];
+                    assert_eq!(column.is_tabbed(), tabbed, "{how:?}");
+                    assert_eq!(column.active_tab_idx(), tabbed.then_some(0), "{how:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_in_drag_modifier_does_not_invert_plain_drag_action() {
+        use crate::config::DragAction;
+        for (drag_modifier, is_modifier_drag, plain_action, expected_reorders) in [
+            ("Alt+Shift", true, DragAction::Merge, false),
+            ("Alt+LShift", true, DragAction::Merge, false),
+            ("Alt+RShift", true, DragAction::Reorder, true),
+            ("Alt", true, DragAction::Merge, true),
+            ("Alt+Shift", false, DragAction::Merge, true),
+        ] {
+            let dragged = TestWindow::new();
+            let peer = TestWindow::new();
+            let target = TestWindow::new();
+            let (dragged, peer, target) = (dragged.id(), peer.id(), target.id());
+            let mut state = modifier_drag_state();
+            state.config.behavior.drag_modifier = drag_modifier.to_string();
+            state.config.behavior.plain_drag_action = plain_action;
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.insert_window(dragged, Some(600)).unwrap();
+            ws.insert_window_in_column(peer, 0).unwrap();
+            ws.insert_window(target, Some(600)).unwrap();
+            ws.focus_window(dragged).unwrap();
+            state.apply_layout().unwrap();
+            let slot = state.snapshot_layout()[&target];
+            let cursor = (slot.x + slot.width * 3 / 4, slot.y + slot.height - 20);
+            let label = format!("{drag_modifier} modifier={is_modifier_drag} {plain_action:?}");
+
+            if is_modifier_drag {
+                start_modifier_drag(&mut state, dragged);
+            } else {
+                state
+                    .injected_cursor_on_resize_border
+                    .insert(dragged, false);
+                state.handle_window_event(WindowEvent::MoveSizeStart(dragged, None));
+                assert_eq!(state.drag_state.as_ref().map(|d| d.hwnd), Some(dragged));
+            }
+            state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, true);
+            assert_eq!(
+                state
+                    .drag_state
+                    .as_ref()
+                    .and_then(|drag| drag.preview_reorders),
+                Some(expected_reorders),
+                "{label}"
+            );
+            assert_eq!(
+                state
+                    .focused_workspace()
+                    .unwrap()
+                    .contains_window(DRAG_PLACEHOLDER_HWND),
+                !expected_reorders,
+                "{label}"
+            );
+
+            if is_modifier_drag {
+                release_modifier_drag(&mut state, dragged, cursor, Release::ShiftDrop);
+            } else {
+                state.finish_tiled_drop_at(dragged, 1, 1, &slot, cursor, true, None);
+            }
+
+            let expected_columns = if expected_reorders {
+                vec![vec![target], vec![dragged, peer]]
+            } else {
+                vec![vec![peer], vec![target, dragged]]
+            };
+            assert_eq!(row_columns(&state, 0), expected_columns, "{label}");
+        }
+    }
+
+    #[test]
+    fn modifier_drag_keeps_manual_width_under_automatic_sizing() {
+        for how in [Release::Drop, Release::ShiftDrop, Release::Cancel] {
+            let windows = [TestWindow::new(), TestWindow::new(), TestWindow::new()];
+            let [dragged, second, third] = windows.each_ref().map(TestWindow::id);
+            let mut state = modifier_drag_state();
+            state.config.layout.auto_column_width = true;
+            state.config.layout.auto_column_widths = [0.8, 0.5, 0.25];
+            let ws = state.focused_workspace_mut().unwrap();
+            for id in [dragged, second, third] {
+                ws.insert_window(id, Some(400)).unwrap();
+            }
+            state.apply_layout().unwrap();
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.focus_window(dragged).unwrap();
+            ws.set_column_width(0, 500).unwrap();
+            state.apply_layout().unwrap();
+            let widths = |state: &AppState| -> Vec<i32> {
+                let ws = state.focused_workspace().unwrap();
+                ws.columns().iter().map(|column| column.width()).collect()
+            };
+            let before = widths(&state);
+            assert_eq!(before[0], 500);
+            let layout = state.snapshot_layout();
+            let cursor = match how {
+                Release::ShiftDrop => (
+                    layout[&third].x + layout[&third].width * 3 / 4,
+                    layout[&third].y + 300,
+                ),
+                _ => (layout[&second].x + 10, layout[&second].y + 300),
+            };
+
+            start_modifier_drag(&mut state, dragged);
+            // Shift+drag reorders live; a plain drag previews a merge.
+            state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, how == Release::ShiftDrop);
+            release_modifier_drag(&mut state, dragged, cursor, how);
+
+            let ws = state.focused_workspace().unwrap();
+            match how {
+                Release::Drop => {
+                    assert_eq!(row_columns(&state, 0), [vec![dragged, second], vec![third]]);
+                    assert!(!ws.manual_width_for_window(dragged));
+                    let half = ws.visible_width(state.viewport_width_for(1)) / 2;
+                    assert!(widths(&state).iter().all(|w| (w - half).abs() <= 20));
+                }
+                Release::ShiftDrop => {
+                    assert_eq!(
+                        row_columns(&state, 0),
+                        [vec![second], vec![third], vec![dragged]]
+                    );
+                    assert!(ws.manual_width_for_window(dragged));
+                    assert_eq!(widths(&state), [before[1], before[2], 500]);
+                }
+                Release::Cancel => {
+                    assert!(ws.manual_width_for_window(dragged));
+                    assert_eq!(widths(&state), before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn modifier_drag_of_a_lone_filled_column_keeps_stored_widths() {
+        for how in [Release::Drop, Release::ShiftDrop, Release::Cancel] {
+            let windows = [TestWindow::new(), TestWindow::new()];
+            let [dragged, other] = windows.each_ref().map(TestWindow::id);
+            let mut state = modifier_drag_state();
+            state.config.layout.auto_column_width = true;
+            state.config.layout.auto_column_widths = [0.6, 0.5, 1.0 / 3.0];
+            state.config.layout.single_column_full_width = true;
+            let ws = state.focused_workspace_mut().unwrap();
+            ws.set_single_column_full_width(true);
+            ws.set_row_layout(&[0.5, 0.5]);
+            ws.insert_window_in_row(dragged, 0, None).unwrap();
+            ws.insert_window_in_row(other, 1, None).unwrap();
+            state.apply_layout().unwrap();
+            let viewport = state.layout_viewport(1);
+            let geometry = |state: &AppState, id: u64| -> (i32, i32) {
+                let ws = state.focused_workspace().unwrap();
+                let (row, column, _) = ws.find_window_location_rc(id).unwrap();
+                let placed = ws.compute_placements_animated(viewport);
+                let placed = placed.iter().find(|p| p.window_id == id).unwrap();
+                (
+                    ws.column_for_row(row, column).unwrap().width(),
+                    placed.rect.width,
+                )
+            };
+            let filled = state
+                .focused_workspace()
+                .unwrap()
+                .visible_width(viewport.width);
+            let (dragged_stored, _) = geometry(&state, dragged);
+            let (other_stored, other_shown) = geometry(&state, other);
+            assert_eq!(other_shown, filled);
+            assert_ne!(dragged_stored, filled);
+            let slot = state.snapshot_layout()[&other];
+            let cursor = (slot.x + slot.width - 40, slot.y + slot.height - 20);
+
+            start_modifier_drag(&mut state, dragged);
+            state.update_drag_hint_at(dragged, cursor.0, cursor.1, 1, how == Release::ShiftDrop);
+            assert_eq!(geometry(&state, dragged).0, dragged_stored, "preview");
+            release_modifier_drag(&mut state, dragged, cursor, how);
+
+            match how {
+                Release::Drop => {
+                    assert_eq!(row_columns(&state, 1), [vec![other, dragged]]);
+                    assert_eq!(geometry(&state, dragged), (other_stored, filled));
+                }
+                Release::ShiftDrop => {
+                    assert_eq!(row_columns(&state, 1), [vec![other], vec![dragged]]);
+                    let (stored, shown) = geometry(&state, other);
+                    assert_eq!(stored, shown, "two columns no longer fill");
+                    assert!(shown < filled * 3 / 5);
+                }
+                Release::Cancel => {
+                    assert_eq!(row_columns(&state, 0), [vec![dragged]]);
+                    assert_eq!(row_columns(&state, 1), [vec![other]]);
+                    assert_eq!(geometry(&state, dragged), (dragged_stored, filled));
+                    assert_eq!(geometry(&state, other), (other_stored, filled));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_destroyed_during_a_modifier_drag_leaves_no_drag_behind() {
+        for destroyed_first in [true, false] {
+            for confirmed in [false, true] {
+                let dragged = TestWindow::new();
+                let peer = TestWindow::new();
+                let target = TestWindow::new();
+                let hwnd = dragged.id();
+                let mut state = modifier_drag_state();
+                let ws = state.focused_workspace_mut().unwrap();
+                ws.insert_window(hwnd, Some(600)).unwrap();
+                ws.insert_window_in_column(peer.id(), 0).unwrap();
+                ws.insert_window(target.id(), Some(600)).unwrap();
+                state.apply_layout().unwrap();
+                let slot = state.snapshot_layout()[&target.id()];
+                let cursor = (slot.x + 10, slot.y + 300);
+                start_modifier_drag(&mut state, hwnd);
+                state.update_drag_hint_at(hwnd, cursor.0, cursor.1, 1, false);
+                drop(dragged);
+
+                let end = WindowEvent::ModifierDragEnd(
+                    hwnd,
+                    confirmed.then(|| ModifierDragDrop {
+                        rect: Rect::new(cursor.0, cursor.1, 200, 100),
+                        cursor,
+                        shift_held: false,
+                    }),
+                );
+                let mut events = [WindowEvent::Destroyed(hwnd), end];
+                if !destroyed_first {
+                    events.reverse();
+                }
+                for event in events {
+                    state.handle_window_event(event);
+                }
+
+                let ws = state.focused_workspace().unwrap();
+                assert!(state.drag_state.is_none());
+                assert!(!ws.contains_window(hwnd), "{destroyed_first} {confirmed}");
+                assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+                assert_eq!(
+                    row_columns(&state, 0),
+                    [vec![peer.id()], vec![target.id()]],
+                    "{destroyed_first} {confirmed}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6356,5 +7012,465 @@ mod failed_drop_lookup_tests {
         assert_eq!(ws.columns()[1].windows(), &[target.id()]);
         assert!(!ws.contains_window(0));
         assert!(!ws.contains_window(DRAG_PLACEHOLDER_HWND));
+    }
+}
+
+#[cfg(test)]
+mod pending_unresponsive_focus_tests {
+    use super::*;
+    use crate::state::PendingUnresponsiveFocus;
+    use leopardwm_ipc::{IpcCommand, IpcResponse};
+
+    const WS1_WINDOW: u64 = 101;
+    const WS9_FROZEN: u64 = 902;
+
+    fn make_state() -> AppState {
+        let mut config = config::Config::default();
+        config.behavior.focus_new_windows = false;
+        let mut state = AppState::new_with_config(
+            config,
+            vec![MonitorInfo {
+                monitor_path: None,
+                id: 1,
+                rect: Rect::new(0, 0, 1920, 1080),
+                work_area: Rect::new(0, 0, 1920, 1040),
+                is_primary: true,
+                device_name: "DISPLAY1".into(),
+                scale_factor: 1.0,
+            }],
+        );
+        state.reduce_motion = true;
+        state.ensure_workspace_exists(1, 8);
+        for (ws_idx, hwnd, width) in [(0, WS1_WINDOW, 900), (8, WS9_FROZEN, 1200)] {
+            state.workspaces.get_mut(&1).unwrap()[ws_idx]
+                .insert_window(hwnd, Some(width))
+                .unwrap();
+            state.injected_window_info.insert(
+                hwnd,
+                leopardwm_platform_win32::WindowInfo {
+                    hwnd,
+                    title: format!("win-{hwnd}"),
+                    class_name: "FixtureClass".into(),
+                    process_id: std::process::id(),
+                    rect: Rect::new(0, 0, width, 900),
+                    visible: true,
+                },
+            );
+            state.injected_live_hwnds.insert(hwnd);
+            state.record_managed_lifetime(hwnd, None);
+        }
+        state.last_prune_at = Some(std::time::Instant::now());
+        state
+    }
+
+    fn set_pending(state: &mut AppState, window_id: u64, scratchpad_summon: bool) {
+        set_pending_with_fg(state, window_id, scratchpad_summon, Some(WS1_WINDOW));
+    }
+
+    fn set_pending_with_fg(
+        state: &mut AppState,
+        window_id: u64,
+        scratchpad_summon: bool,
+        observed_foreground: Option<u64>,
+    ) {
+        state.pending_unresponsive_focus = Some(PendingUnresponsiveFocus {
+            window_id,
+            token: state.managed_lifetime_tokens.get(&window_id).copied(),
+            scratchpad_summon,
+            observed_foreground,
+            probe_hwnd: window_id,
+        });
+    }
+
+    // Behavior: a still-wanted pending unresponsive focus retries once when the
+    // owner answers and clears the pending entry; while it still does not
+    // answer, the entry stays pending with zero focus requests.
+    // Regression: failing to clear or retry leaves focus stranded or loops.
+    #[test]
+    fn retry_waits_while_unresponsive_then_focuses_once_when_wanted() {
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.previous_focused_hwnd, Some(WS9_FROZEN));
+        set_pending(&mut state, WS9_FROZEN, false);
+
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| false,
+            |_, id| focused.push(id),
+        ));
+        assert!(focused.is_empty());
+        assert!(state.pending_unresponsive_focus.is_some());
+
+        assert!(state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(focused, vec![WS9_FROZEN]);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // Second retry is a no-op.
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(focused, vec![WS9_FROZEN]);
+    }
+
+    // Behavior: if OS foreground drifted without a Focused event (or moved to
+    // the pending window itself), retry clears without stealing focus; matching
+    // placeholder foreground still retries; a cloaked target keeps its entry.
+    // Regression: retrying after silent foreground drift steals focus from
+    // Start/Search/Taskbar/dialogs that emitted no managed Focused event.
+    #[test]
+    fn foreground_drift_clears_without_stealing_and_cloaked_keeps_pending() {
+        let setup = |observed_fg| {
+            let mut state = make_state();
+            assert!(matches!(
+                state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+                IpcResponse::Ok
+            ));
+            set_pending_with_fg(&mut state, WS9_FROZEN, false, observed_fg);
+            state
+        };
+
+        for (observed, current) in [
+            (Some(WS1_WINDOW), Some(555)),
+            (Some(WS1_WINDOW), None),
+            (None, Some(555)),
+            (Some(WS1_WINDOW), Some(WS9_FROZEN)),
+        ] {
+            let mut state = setup(observed);
+            let mut focused = Vec::new();
+            assert!(!state.retry_pending_unresponsive_focus_with(
+                || current,
+                |_| true,
+                |_, id| focused.push(id),
+            ));
+            assert!(
+                focused.is_empty(),
+                "observed={observed:?}, current={current:?}"
+            );
+            assert_eq!(state.pending_unresponsive_focus, None);
+        }
+
+        // Unchanged placeholder foreground still retries.
+        let placeholder_fg = Some(888);
+        let mut state = setup(placeholder_fg);
+        let mut focused = Vec::new();
+        assert!(state.retry_pending_unresponsive_focus_with(
+            || placeholder_fg,
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(focused, vec![WS9_FROZEN]);
+
+        // Cloaked target keeps pending_unresponsive_focus without focusing.
+        let mut state = setup(Some(WS1_WINDOW));
+        leopardwm_platform_win32::mark_ghost_cloaked(WS9_FROZEN);
+        let retried = state.retry_pending_unresponsive_focus();
+        leopardwm_platform_win32::unmark_ghost_cloaked(WS9_FROZEN);
+        assert!(!retried);
+        assert_eq!(
+            state.pending_unresponsive_focus.map(|p| p.window_id),
+            Some(WS9_FROZEN)
+        );
+    }
+
+    // Behavior: moving focus away by command, another window, or an unmanaged
+    // window clears pending_unresponsive_focus so waking never pulls back;
+    // handing off to our own focus placeholder preserves it.
+    // Regression: leaving the pending target across focus changes would steal
+    // focus back when the frozen window later wakes.
+    #[test]
+    fn moving_focus_away_clears_pending_but_placeholder_handoff_preserves_it() {
+        // Command moves to workspace 1.
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 1 }),
+            IpcResponse::Ok
+        ));
+        assert_eq!(state.pending_unresponsive_focus, None);
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert!(focused.is_empty());
+        assert_eq!(state.active_workspace_idx(1), 0);
+
+        // Unmanaged window focus clears pending_unresponsive_focus.
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        state.injected_window_info.insert(
+            555,
+            leopardwm_platform_win32::WindowInfo {
+                hwnd: 555,
+                title: "unmanaged".into(),
+                class_name: "OtherClass".into(),
+                process_id: std::process::id(),
+                rect: Rect::new(0, 0, 400, 300),
+                visible: true,
+            },
+        );
+        state.on_unmanaged_window_focused(555);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // Focus placeholder handoff preserves pending_unresponsive_focus.
+        let mut state = make_state();
+        let placeholder = leopardwm_platform_win32::focus_placeholder::FocusPlaceholder::new()
+            .expect("create focus placeholder");
+        let placeholder_id = placeholder.window_id();
+        state.focus_placeholder = Some(placeholder);
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        state.on_unmanaged_window_focused(placeholder_id);
+        assert_eq!(
+            state.pending_unresponsive_focus.map(|p| p.window_id),
+            Some(WS9_FROZEN)
+        );
+    }
+
+    // Behavior: destroying a window (take_managed_lifetime_token) or replacing
+    // its live lifetime token clears pending_unresponsive_focus without
+    // focusing the replacement.
+    // Regression: ignoring token mismatch would focus a recycled handle.
+    #[test]
+    fn destroyed_or_replaced_window_clears_pending_without_focusing() {
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        let _ = state.take_managed_lifetime_token(WS9_FROZEN);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        set_pending(&mut state, WS9_FROZEN, false);
+        let old_token = state.injected_managed_tokens[&WS9_FROZEN];
+        state
+            .injected_managed_tokens
+            .insert(WS9_FROZEN, old_token + 1);
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(state.pending_unresponsive_focus, None);
+        assert!(focused.is_empty());
+    }
+
+    // Behavior: a busy summoned scratchpad keeps pending_unresponsive_focus
+    // while previous_focused_hwnd remains on the old window; when it answers
+    // while still shown it gets one focus request and clears; if the user
+    // moved focus away first, the pending entry is cleared with no request.
+    // Regression: checking previous_focused_hwnd for scratchpad summons would
+    // drop the retry immediately.
+    #[test]
+    fn busy_scratchpad_pending_focus_retries_while_shown_and_clears_on_focus_away() {
+        let scratchpad_id = 777;
+        let setup = || {
+            let mut state = make_state();
+            state.workspaces.get_mut(&1).unwrap()[0]
+                .add_floating(scratchpad_id, Rect::new(100, 100, 600, 400))
+                .unwrap();
+            state.injected_window_info.insert(
+                scratchpad_id,
+                leopardwm_platform_win32::WindowInfo {
+                    hwnd: scratchpad_id,
+                    title: "scratchpad".into(),
+                    class_name: "FixtureClass".into(),
+                    process_id: std::process::id(),
+                    rect: Rect::new(100, 100, 600, 400),
+                    visible: true,
+                },
+            );
+            state.injected_live_hwnds.insert(scratchpad_id);
+            state.record_managed_lifetime(scratchpad_id, None);
+            state.scratchpad = Some(crate::state::ScratchpadState {
+                window_id: scratchpad_id,
+                shown: true,
+                saved_rect: Some(Rect::new(100, 100, 600, 400)),
+                frame_insets: None,
+                origin_row: 0,
+                origin_column: 0,
+                origin_sibling: None,
+            });
+            state.previous_focused_hwnd = Some(WS1_WINDOW);
+            set_pending(&mut state, scratchpad_id, true);
+            state
+        };
+
+        // Still shown when it answers -> retries once and clears.
+        let mut state = setup();
+        let mut focused = Vec::new();
+        assert!(state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(focused, vec![scratchpad_id]);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // User moves focus away before it answers -> cleared, no request.
+        let mut state = setup();
+        state.handle_window_event(WindowEvent::Focused(WS9_FROZEN, 1_000));
+        assert_eq!(state.pending_unresponsive_focus, None);
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert!(focused.is_empty());
+
+        // Clicking back to the already-tracked window clears the pending summon.
+        let mut state = setup();
+        state.handle_window_event(WindowEvent::Focused(WS1_WINDOW, 1_000));
+        assert_eq!(state.pending_unresponsive_focus, None);
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |_| true,
+            |_, id| focused.push(id),
+        ));
+        assert!(focused.is_empty());
+
+        // Non-scratchpad TargetUnresponsive recorded directly captures injected foreground.
+        let mut state = make_state();
+        state.injected_foreground_hwnd = Some(Some(WS1_WINDOW));
+        state.record_foreground_outcome(
+            WS9_FROZEN,
+            leopardwm_platform_win32::ForegroundRequestOutcome::TargetUnresponsive,
+            false,
+        );
+        assert_eq!(
+            state.pending_unresponsive_focus,
+            Some(PendingUnresponsiveFocus {
+                window_id: WS9_FROZEN,
+                token: state.managed_lifetime_tokens.get(&WS9_FROZEN).copied(),
+                scratchpad_summon: false,
+                observed_foreground: Some(WS1_WINDOW),
+                probe_hwnd: WS9_FROZEN,
+            })
+        );
+    }
+
+    // Behavior: refusal against an unresponsive old foreground blocker stores
+    // that blocker HWND as both observed_foreground and probe_hwnd, waits while
+    // the blocker stays silent (never probing the responsive target instead),
+    // retries the target once when the blocker answers, and clears without
+    // retrying if foreground drifts or focus moves away.
+    // Regression: fails if refusal drops the error, probes the responsive target
+    // instead of the silent blocker, or pulls back after foreground drift.
+    #[test]
+    fn refused_with_unresponsive_foreground_retries_on_blocker_wake_only() {
+        let mut state = make_state();
+        assert!(matches!(
+            state.handle_command(IpcCommand::SwitchWorkspace { index: 9 }),
+            IpcResponse::Ok
+        ));
+        state.injected_foreground_hwnd = Some(Some(WS1_WINDOW));
+        state.record_foreground_outcome(
+            WS9_FROZEN,
+            leopardwm_platform_win32::ForegroundRequestOutcome::RefusedWithUnresponsiveForeground(
+                WS1_WINDOW,
+            ),
+            false,
+        );
+        assert_eq!(
+            state.pending_unresponsive_focus,
+            Some(PendingUnresponsiveFocus {
+                window_id: WS9_FROZEN,
+                token: state.managed_lifetime_tokens.get(&WS9_FROZEN).copied(),
+                scratchpad_summon: false,
+                observed_foreground: Some(WS1_WINDOW),
+                probe_hwnd: WS1_WINDOW,
+            })
+        );
+
+        let mut probed = Vec::new();
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |id| {
+                probed.push(id);
+                false
+            },
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(probed, vec![WS1_WINDOW]);
+        assert!(focused.is_empty());
+
+        assert!(state.retry_pending_unresponsive_focus_with(
+            || Some(WS1_WINDOW),
+            |id| {
+                probed.push(id);
+                id == WS1_WINDOW
+            },
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(probed, vec![WS1_WINDOW, WS1_WINDOW]);
+        assert_eq!(focused, vec![WS9_FROZEN]);
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // Foreground drift during the blocker probe cancels without retrying.
+        state.record_foreground_outcome(
+            WS9_FROZEN,
+            leopardwm_platform_win32::ForegroundRequestOutcome::RefusedWithUnresponsiveForeground(
+                WS1_WINDOW,
+            ),
+            false,
+        );
+        let mut fg_reads = 0;
+        let mut probed = Vec::new();
+        let mut focused = Vec::new();
+        assert!(!state.retry_pending_unresponsive_focus_with(
+            || {
+                fg_reads += 1;
+                Some(if fg_reads == 1 { WS1_WINDOW } else { 555 })
+            },
+            |id| {
+                probed.push(id);
+                true
+            },
+            |_, id| focused.push(id),
+        ));
+        assert_eq!(probed, vec![WS1_WINDOW]);
+        assert!(focused.is_empty());
+        assert_eq!(state.pending_unresponsive_focus, None);
+
+        // Shared result seam clears older pending on Err (used by ui_sync and scratchpad).
+        set_pending(&mut state, WS9_FROZEN, false);
+        state.record_foreground_result(
+            WS9_FROZEN,
+            Err(leopardwm_platform_win32::Win32Error::WindowNotFound(0)),
+            false,
+        );
+        assert_eq!(state.pending_unresponsive_focus, None);
     }
 }

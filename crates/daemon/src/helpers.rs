@@ -53,6 +53,32 @@ pub(crate) fn taskbar_button_action(
     }
 }
 
+/// Scaled tab strip geometry where `height + gap == reserve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScaledTabStrip {
+    pub height: i32,
+    pub gap: i32,
+    pub reserve: i32,
+}
+
+/// Derive the scaled strip gap from the rounded reserve so separate rounding
+/// cannot push the strip top above the row top at fractional DPI scales.
+pub(crate) fn scale_tab_strip(
+    tab_strip_height: u32,
+    gap: i32,
+    scale_factor: f64,
+) -> ScaledTabStrip {
+    let raw_height = tab_strip_height.min(i32::MAX as u32) as i32;
+    let raw_reserve = raw_height.saturating_add(gap.max(0));
+    let reserve = scale_px(raw_reserve, scale_factor).max(0);
+    let height = scale_px(raw_height, scale_factor).clamp(0, reserve);
+    ScaledTabStrip {
+        height,
+        gap: reserve - height,
+        reserve,
+    }
+}
+
 /// Config distances are logical pixels (96 DPI); workspace distances are
 /// scaled for the monitor.
 pub(crate) struct ScaledLayoutParams {
@@ -89,9 +115,8 @@ impl ScaledLayoutParams {
         // active tab — same spacing as between adjacent columns and
         // within a Vertical column. Reusing `layout.gap` keeps the
         // visual rhythm consistent across the workspace.
-        let strip_height = appearance.tab_strip_height.min(i32::MAX as u32) as i32;
-        let strip_with_gap = strip_height.saturating_add(layout.gap.max(0));
-        let tab_strip_reserve_px = scale_px(strip_with_gap, scale_factor);
+        let tab_strip_reserve_px =
+            scale_tab_strip(appearance.tab_strip_height, layout.gap, scale_factor).reserve;
 
         let base = viewport_width
             .saturating_sub(outer_gap_left.max(0))
@@ -188,8 +213,17 @@ impl AppState {
         // Reload can change ghost-animation settings or monitor assumptions;
         // abort the in-flight transition before applying the new config.
         self.abort_active_ghost_transition();
-        if self.overview_open && self.config.overview.all_monitors != config.overview.all_monitors {
+        let layout_changed = self.config.overview.layout != config.overview.layout;
+        let was_strip = self.open_strip.is_some();
+        if self.overview_open
+            && (layout_changed
+                || (!was_strip
+                    && self.config.overview.all_monitors != config.overview.all_monitors))
+        {
             self.hide_overview();
+            if layout_changed && was_strip {
+                self.overview_focus_pending = false;
+            }
         }
         let old_border_on = self.config.appearance.active_border;
         let previous_fixed_size_windows = self.config.behavior.fixed_size_windows;
@@ -241,11 +275,18 @@ impl AppState {
             );
 
             for (ws_idx, workspace) in ws_vec.iter_mut().enumerate() {
+                // Clear cached automatic sizing on every workspace, even inactive
+                // ones: an off/on cycle must not retain an old manual width.
+                if !self.config.layout.auto_column_width {
+                    workspace.auto_size_columns(viewport_width, None);
+                }
                 // Read the previously-applied scaled gap values from the workspace
                 // (not the raw config values) so rescale_column_widths works correctly.
                 let old_gap = workspace.gap();
                 let (old_ol, old_or, _, _) = workspace.outer_gaps();
                 let old_center_columns = workspace.center_columns();
+                let full_width_changed = workspace.single_column_full_width()
+                    != self.config.layout.single_column_full_width;
                 let new_center_columns = self.config.layout.center_columns.center_columns.into();
                 let leaving_column_centering = old_center_columns != CenterColumns::Off
                     && new_center_columns == CenterColumns::Off;
@@ -259,6 +300,7 @@ impl AppState {
                 workspace.set_centering_mode(self.config.layout.centering_mode.into());
                 workspace.set_center_past_edges(self.config.layout.center_past_edges);
                 workspace.set_fit_unfocused(self.config.layout.fit_unfocused);
+                workspace.set_single_column_full_width(self.config.layout.single_column_full_width);
                 if !leaving_column_centering {
                     workspace.set_center_columns(new_center_columns);
                 }
@@ -278,7 +320,15 @@ impl AppState {
                     workspace.reconcile_scroll_bounds(viewport_width);
                 }
 
-                workspace.ensure_focused_visible_animated(viewport_width);
+                if full_width_changed {
+                    workspace.stop_animation();
+                    workspace.reconcile_scroll_bounds(viewport_width);
+                    for row_idx in 0..workspace.rows().len() {
+                        workspace.ensure_focused_visible_for_row(row_idx, viewport_width);
+                    }
+                } else {
+                    workspace.ensure_focused_visible_animated(viewport_width);
+                }
             }
         }
 
@@ -883,6 +933,15 @@ impl AppState {
             .copied()
             .find(|&w| w != window_id);
         Some((row, col, sibling))
+    }
+
+    /// Where to flash the snap hint after a resize command. Not over the strip
+    /// overview, which shows the column somewhere else.
+    pub(crate) fn resize_hint_rect(&self) -> Option<Rect> {
+        if !self.config.snap_hints.enabled || self.open_strip.is_some() {
+            return None;
+        }
+        self.get_focused_column_rect()
     }
 
     pub(crate) fn get_focused_column_rect(&self) -> Option<Rect> {

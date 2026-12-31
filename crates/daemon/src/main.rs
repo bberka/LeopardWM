@@ -25,6 +25,7 @@ mod managed_lifetime_tests;
 mod monitors;
 mod notify;
 mod overview;
+mod overview_strip;
 mod persistence;
 mod physical_placement;
 mod quit_fallback;
@@ -69,10 +70,10 @@ use leopardwm_platform_win32::{
     enumerate_monitors, enumerate_windows, format_hotkey, install_event_hooks,
     install_keyboard_hook, install_mouse_hook, overlay::OverlayWindow,
     register_gestures_with_raw_input, register_system_events, restore_windows_moved_offscreen,
-    set_display_change_sender, set_dpi_awareness, set_high_process_priority,
-    set_power_state_sender, set_recording, set_session_end_handler, uncloak_all_visible_windows,
-    wait_for_window_style_requests, GestureEvent, HotkeyBind, HotkeyId, KeyboardHookEvent,
-    KeyboardHookHandle, Modifiers, MonitorId, MonitorInfo, MouseHookHandle, WindowEvent,
+    set_display_change_sender, set_dpi_awareness, set_power_state_sender, set_recording,
+    set_session_end_handler, uncloak_all_visible_windows, wait_for_window_style_requests,
+    GestureEvent, HotkeyBind, HotkeyId, KeyboardHookEvent, KeyboardHookHandle, Modifiers,
+    MonitorId, MonitorInfo, MouseHookHandle, WindowEvent,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -188,6 +189,7 @@ async fn setup_daemon_runtime(
     let session_end_event_tx = event_tx.clone();
     if let Err(e) = set_session_end_handler(Arc::new(move || {
         leopardwm_platform_win32::floating_topmost::begin_recovery();
+        leopardwm_platform_win32::stop_modifier_drag();
         restore_windows_for_session_end(
             &session_end_event_tx,
             &apply_worker_cancelled,
@@ -316,6 +318,7 @@ fn install_console_control_signal_handlers(
             // on_window_moved_or_resized and re-park windows at the sentinel.
             // Do not lock AppState: a wedged apply worker could burn the OS budget.
             leopardwm_platform_win32::floating_topmost::begin_recovery();
+            leopardwm_platform_win32::stop_modifier_drag();
             apply_worker_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
             apply_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             leopardwm_platform_win32::floating_topmost::recover(
@@ -634,6 +637,9 @@ fn resolve_hotkey_binds(config: &Config) -> ResolvedHotkeys {
             log_text::text(&issue.message)
         );
     }
+    for overlap in &resolved.overlaps {
+        info!("Hotkey overlap: {}", log_text::text(overlap));
+    }
     // Include blocked F-key triggers to preserve the hook's modifier mask.
     // Resolution already deduplicated physical IDs, including across aliases.
     for entry in resolved.bindings {
@@ -727,6 +733,7 @@ async fn run_shutdown_cleanup(
     // Terminal: every caller ends the process. Demote first, bounded, and never
     // reconcile again; the latch keeps the writer from promoting after this.
     leopardwm_platform_win32::floating_topmost::begin_recovery();
+    leopardwm_platform_win32::stop_modifier_drag();
     leopardwm_platform_win32::floating_topmost::recover(
         leopardwm_platform_win32::floating_topmost::Scope::Desktop,
         Some(std::time::Instant::now() + SHUTDOWN_TOPMOST_BUDGET),
@@ -735,6 +742,7 @@ async fn run_shutdown_cleanup(
 
     let (managed_window_ids, pending_apply_workers, apply_timeout) = {
         let mut state = state.lock().await;
+        state.skip_orderly_quit_recovery = mode == ShutdownMode::PanicRevert;
         // Restore WS_MAXIMIZEBOX before visibility recovery so Windows allows resize
         state.restore_snap_for_all_windows();
         let pending_apply_workers = state.begin_shutdown_or_revert();
@@ -774,7 +782,16 @@ async fn run_shutdown_cleanup(
         );
         leopardwm_platform_win32::restore_maximizebox_panic_recovery();
     }
-    run_visibility_recovery_pass(&managed_window_ids, mode.label());
+    let run_recovery = async |label: &str| {
+        if mode == ShutdownMode::Graceful {
+            let (current_managed, stale_managed) =
+                state.lock().await.managed_window_ids_for_orderly_quit();
+            run_orderly_quit_visibility_recovery(&current_managed, &stale_managed, label);
+        } else {
+            run_visibility_recovery_pass(&managed_window_ids, label);
+        }
+    };
+    run_recovery(mode.label()).await;
 
     if !pending_workers.is_empty() {
         for attempt in 1..=SHUTDOWN_RECOVERY_RETRY_ATTEMPTS {
@@ -790,7 +807,7 @@ async fn run_shutdown_cleanup(
                 SHUTDOWN_RECOVERY_RETRY_ATTEMPTS,
                 timed_out_workers.max(pending_workers.len())
             );
-            run_visibility_recovery_pass(&managed_window_ids, mode.label());
+            run_recovery(mode.label()).await;
             if pending_workers.is_empty() {
                 break;
             }
@@ -807,7 +824,7 @@ async fn run_shutdown_cleanup(
             let _ = join_with_timeout(worker, SHUTDOWN_FINAL_JOIN_TIMEOUT);
         }
         pending_workers.retain(Option::is_some);
-        run_visibility_recovery_pass(&managed_window_ids, mode.label());
+        run_recovery(mode.label()).await;
         if !pending_workers.is_empty() {
             warn!(
                 "{} timed-out apply worker(s) still running after final {} bounded joins ({} ms each); exiting without detached recovery threads",
@@ -841,8 +858,20 @@ async fn stop_animation_worker_and_run_recovery(
     // dequeue buffered frames — those are no-ops only because
     // begin_shutdown_or_revert latched apply_worker_cancelled. Async
     // SWP_ASYNCWINDOWPOS work and timed-out apply workers may still complete.
-    let managed_window_ids = state.lock().await.all_managed_window_ids();
-    run_visibility_recovery_pass(&managed_window_ids, "post-animation-worker");
+    let state = state.lock().await;
+    if !state.skip_orderly_quit_recovery {
+        let (managed_windows, stale_managed_ids) = state.managed_window_ids_for_orderly_quit();
+        drop(state);
+        run_orderly_quit_visibility_recovery(
+            &managed_windows,
+            &stale_managed_ids,
+            "post-animation-worker",
+        );
+    } else {
+        let managed_window_ids = state.all_managed_window_ids();
+        drop(state);
+        run_visibility_recovery_pass(&managed_window_ids, "post-animation-worker");
+    }
 }
 
 /// Reposition the resize overlay directly on a DwmFlush-aligned thread to avoid
@@ -1004,12 +1033,6 @@ fn bootstrap_config() -> Result<(
         eprintln!("[leopardwm] Warning: Failed to set DPI awareness (may already be set)");
     }
 
-    if set_high_process_priority() {
-        eprintln!("[leopardwm] Process priority set to High");
-    } else {
-        eprintln!("[leopardwm] Warning: Failed to set process priority to High");
-    }
-
     match config::ensure_config_on_disk() {
         Ok(Some(path)) => eprintln!(
             "[leopardwm] Created default config: {}",
@@ -1166,6 +1189,8 @@ fn install_panic_hook() {
             log_text::panic_record(info.location(), log_text::panic_payload(info.payload()))
         );
         eprintln!("[leopardwm] PANIC detected — emergency uncloaking all windows");
+        // No drag move may land on a window after recovery has placed it.
+        leopardwm_platform_win32::stop_modifier_drag();
         // Floats come down before any style or geometry recovery touches them.
         leopardwm_platform_win32::floating_topmost::recover(
             leopardwm_platform_win32::floating_topmost::Scope::Desktop,
@@ -2075,11 +2100,7 @@ async fn handle_ipc_command(
         let response = state.handle_command(cmd);
         let animating = state.is_animating();
 
-        let rect = if is_resize && state.config.snap_hints.enabled {
-            state.get_focused_column_rect()
-        } else {
-            None
-        };
+        let rect = is_resize.then(|| state.resize_hint_rect()).flatten();
         let duration = state.config.snap_hints.duration_ms;
 
         (response, animating, rect, duration)
@@ -2176,29 +2197,14 @@ fn flush_drag_hint(state: &mut AppState, overlay: &Option<OverlayWindow>) {
     if let Some(hint) = state.pending_drag_hint.take() {
         if let Some(overlay) = overlay {
             match hint {
-                crate::state::DragHintAction::ShowGhost { rect } => overlay.show_snap_target(rect),
-                crate::state::DragHintAction::Hide => overlay.hide(),
+                // It would lie above the strip overview, at desktop zoom.
+                crate::state::DragHintAction::ShowGhost { rect } if state.open_strip.is_none() => {
+                    overlay.show_snap_target(rect);
+                }
+                crate::state::DragHintAction::ShowGhost { .. }
+                | crate::state::DragHintAction::Hide => overlay.hide(),
             }
         }
-    }
-}
-
-/// Grace delay when `WM_DISPLAYCHANGE` reports fewer live monitors than tracked
-/// so brief 1-2s HDMI/DP wake flaps do not migrate windows onto the primary
-/// monitor before the display reconnects.
-const MONITOR_REMOVAL_GRACE_MS: u64 = 3000;
-
-fn display_change_debounce_ms(
-    is_work_area_only: bool,
-    live_monitor_count: Option<usize>,
-    known_monitor_count: usize,
-) -> u64 {
-    if is_work_area_only {
-        180
-    } else if live_monitor_count.is_some_and(|live| live < known_monitor_count) {
-        MONITOR_REMOVAL_GRACE_MS
-    } else {
-        500
     }
 }
 
@@ -2215,7 +2221,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
         WindowEvent::DisplayChange | WindowEvent::WorkAreaChanged
     ) {
         leopardwm_platform_win32::clear_inset_cache();
-        let (locked, known_monitor_count) = {
+        let locked = {
             let mut state = ctx.state.lock().await;
             state.refresh_high_contrast();
             state.invalidate_physical_display_change();
@@ -2229,7 +2235,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             if state.session_locked {
                 state.display_change_deferred_while_locked = true;
             }
-            (state.session_locked, state.monitors.len())
+            state.session_locked
         };
         if let Some(handle) = ctx.display_change_timer.take() {
             handle.abort();
@@ -2238,26 +2244,12 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             return;
         }
         // A work-area change coalesces fast; a topology/DPI change needs to
-        // settle. When a monitor disappears (e.g. a 1-2s HDMI/DP wake flap),
-        // wait a longer grace period before migrating its windows onto primary.
-        let is_work_area_only = matches!(win_event, WindowEvent::WorkAreaChanged);
-        let live_monitor_count = if is_work_area_only {
-            None
+        // settle. Take the longer of the two if both are in flight.
+        let debounce_ms = if matches!(win_event, WindowEvent::WorkAreaChanged) {
+            180
         } else {
-            leopardwm_platform_win32::enumerate_monitors()
-                .ok()
-                .map(|monitors| monitors.len())
+            500
         };
-        let debounce_ms =
-            display_change_debounce_ms(is_work_area_only, live_monitor_count, known_monitor_count);
-        if debounce_ms == MONITOR_REMOVAL_GRACE_MS {
-            info!(
-                "Monitor count dropped ({} -> {}); waiting {}ms grace period before reconciling",
-                known_monitor_count,
-                live_monitor_count.unwrap_or(0),
-                debounce_ms
-            );
-        }
         let dc_tx = ctx.event_tx.clone();
         *ctx.display_change_timer = Some(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(debounce_ms)).await;
@@ -2270,10 +2262,8 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             let mut state = ctx.state.lock().await;
             state.focus_follows_mouse_generation =
                 state.focus_follows_mouse_generation.wrapping_add(1);
-            let suppressed =
-                state.drag_state.is_some() || state.resize_hwnd.is_some() || state.session_locked;
             (
-                state.config.behavior.focus_follows_mouse && !suppressed,
+                state.config.behavior.focus_follows_mouse && !state.session_locked,
                 state.config.behavior.focus_follows_mouse_delay_ms,
                 state.focus_follows_mouse_generation,
             )
@@ -2296,7 +2286,7 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             state.focus_follows_mouse_generation =
                 state.focus_follows_mouse_generation.wrapping_add(1);
             (
-                state.config.behavior.focus_follows_mouse && !state.session_locked,
+                state.config.behavior.focus_follows_mouse,
                 state.config.behavior.focus_follows_mouse_delay_ms,
                 state.focus_follows_mouse_generation,
             )
@@ -2312,8 +2302,6 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
                 generation,
                 leopardwm_platform_win32::focus_lock_blocks_focus,
             );
-        } else if let Some(handle) = ctx.focus_follows_mouse_timer.take() {
-            handle.abort();
         }
     } else if let WindowEvent::MouseLeftManaged = win_event {
         {
@@ -2328,17 +2316,8 @@ async fn process_window_event(ctx: &mut EventLoopCtx<'_>, win_event: WindowEvent
             handle.abort();
         }
     } else {
-        if matches!(win_event, WindowEvent::MoveSizeStart(..)) {
-            if let Some(handle) = ctx.focus_follows_mouse_timer.take() {
-                handle.abort();
-            }
-        }
         {
             let mut state = ctx.state.lock().await;
-            if matches!(win_event, WindowEvent::MoveSizeStart(..)) {
-                state.focus_follows_mouse_generation =
-                    state.focus_follows_mouse_generation.wrapping_add(1);
-            }
             if let WindowEvent::Uncloaked(hwnd, _) = win_event {
                 if !state.has_pending_uncloak_retry(hwnd) {
                     state.handle_window_event(win_event);
@@ -2428,11 +2407,8 @@ fn handle_recorded_hotkey(hotkey_state: &mut HotkeyState, modifiers: Modifiers, 
     }
 }
 
-fn input_targets_focused_window(state: &AppState, cmd: &IpcCommand) -> bool {
+fn input_targets_focused_window(cmd: &IpcCommand) -> bool {
     use IpcCommand::*;
-    if matches!(cmd, NudgeLeft | NudgeRight) {
-        return state.focused_floating_window().is_some();
-    }
     matches!(
         cmd,
         MoveColumnLeft
@@ -2454,6 +2430,8 @@ fn input_targets_focused_window(state: &AppState, cmd: &IpcCommand) -> bool {
             | MoveWindowToMonitorUp
             | MoveWindowToMonitorDown
             | Resize { .. }
+            | NudgeLeft
+            | NudgeRight
             | CloseWindow
             | ToggleFloating
             | Float
@@ -2481,13 +2459,20 @@ fn input_targets_focused_window(state: &AppState, cmd: &IpcCommand) -> bool {
 }
 
 fn input_command_allowed(state: &AppState, cmd: &IpcCommand, captured: Option<u64>) -> bool {
-    if !input_targets_focused_window(state, cmd) {
+    if !input_targets_focused_window(cmd)
+        || (matches!(cmd, IpcCommand::NudgeLeft | IpcCommand::NudgeRight)
+            && state.focused_floating_window().is_none())
+    {
         return true;
     }
     #[cfg(test)]
     let current = state.injected_foreground_hwnd.flatten();
     #[cfg(not(test))]
     let current = leopardwm_platform_win32::get_foreground_window();
+    // The strip overview holds the foreground for the focused window it marks.
+    if state.open_strip.is_some() && captured.is_some() && captured == state.strip_window_id() {
+        return captured == current && !state.focus_is_minimized();
+    }
     if matches!(
         cmd,
         IpcCommand::MoveToWorkspace { .. }
@@ -2576,11 +2561,7 @@ async fn handle_hotkey_event(
                         warn!("Hotkey command failed: {}", log_text::text(message));
                     }
                     let animating = state.is_animating();
-                    let rect = if is_resize && state.config.snap_hints.enabled {
-                        state.get_focused_column_rect()
-                    } else {
-                        None
-                    };
+                    let rect = is_resize.then(|| state.resize_hint_rect()).flatten();
                     let duration = state.config.snap_hints.duration_ms;
                     (animating, rect, duration, reloaded)
                 };
@@ -3148,14 +3129,21 @@ fn spawn_periodic_ticker(event_tx: &mpsc::Sender<DaemonEvent>) {
     });
 }
 
-async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
-    let mut state = ctx.state.lock().await;
+fn run_periodic_checks(state: &mut AppState) -> bool {
     if state.topmost_recheck {
         state.reconcile_floating_topmost(true);
     }
+    state.retry_pending_unresponsive_focus();
     let focus_changed = state.check_tracked_focus_liveness();
     let moves_checked = state.recheck_deferred_window_moves();
-    if !focus_changed && !moves_checked {
+    let scratchpad_rechecked = state.recheck_hidden_scratchpad_park();
+    let inactive_rechecked = state.recheck_inactive_workspace_parks();
+    focus_changed || moves_checked || scratchpad_rechecked || inactive_rechecked
+}
+
+async fn handle_periodic_check(ctx: &mut EventLoopCtx<'_>) {
+    let mut state = ctx.state.lock().await;
+    if !run_periodic_checks(&mut state) {
         return;
     }
     if state.overview_open {
@@ -3649,6 +3637,17 @@ async fn handle_overview_event(
     event: leopardwm_platform_win32::overview::OverviewEvent,
 ) {
     use leopardwm_platform_win32::overview::OverviewEvent;
+    let bindings = ctx.hotkey_state.generation;
+    let handled_by_strip = ctx.state.lock().await.with_icon_refresh_scope(|s| {
+        s.handle_strip_event(
+            event,
+            bindings,
+            leopardwm_platform_win32::overview::is_input_session_current,
+        )
+    });
+    if handled_by_strip {
+        return;
+    }
     match event {
         OverviewEvent::ActivateWindow(wid) => {
             let mut s = ctx.state.lock().await;
@@ -3702,11 +3701,7 @@ async fn handle_overview_event(
         }
         OverviewEvent::Dismissed { cycle } => {
             let mut s = ctx.state.lock().await;
-            if s.overview_open
-                && s.overview_overlay
-                    .as_ref()
-                    .is_some_and(|overlay| overlay.is_current_cycle(cycle))
-            {
+            if s.is_open_overview_cycle(cycle) && !s.dismiss_strip() {
                 // The overlay already played its zoom-out and hid itself
                 // before sending Dismissed (or had nothing to animate):
                 // pure bookkeeping (open flag + foreground sync) over an
@@ -3714,8 +3709,18 @@ async fn handle_overview_event(
                 s.hide_overview();
             }
         }
+        OverviewEvent::Close { cycle } => {
+            let mut s = ctx.state.lock().await;
+            if s.is_open_overview_cycle(cycle) {
+                s.hide_overview_animated(None);
+            }
+        }
         // Carries no action: the after-event reconcile releases overlay suppression.
         OverviewEvent::CloseFinished => {}
+        // Only the strip sends these; see `handle_strip_event`.
+        OverviewEvent::Navigate { .. }
+        | OverviewEvent::FocusWorkspace(_)
+        | OverviewEvent::StepWorkspace { .. } => {}
     }
     let mut state = ctx.state.lock().await;
     if state.is_animating() && !*ctx.animation_active {
@@ -4114,14 +4119,12 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                 // is removed. A landing that timed out has paused tiling, which
                 // already released every source, so none is blocked again.
                 let mut exposed_ghosts = Vec::with_capacity(surviving.len());
-                let mut uncloaked_for_nudge = Vec::with_capacity(surviving.len());
                 if landing_ok {
                     for wid in &surviving {
                         if state.physical_landing_is_safe_to_expose(*wid) {
                             leopardwm_platform_win32::unmark_ghost_cloaked(*wid);
                             leopardwm_platform_win32::apply_cloak_state(*wid);
                             exposed_ghosts.push(*wid);
-                            uncloaked_for_nudge.push(*wid);
                         } else {
                             warn!(
                                 "Ghost source {} remains blocked after an unconfirmed physical landing",
@@ -4140,12 +4143,8 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                             leopardwm_platform_win32::unmark_ghost_cloaked(wid);
                             leopardwm_platform_win32::apply_cloak_state(wid);
                             state.ghost_sources_pending_safe_landing.remove(&wid);
-                            uncloaked_for_nudge.push(wid);
                         }
                     }
-                    leopardwm_platform_win32::nudge_uncloaked_sticky_compositor_windows(
-                        &uncloaked_for_nudge,
-                    );
                 } else if !state.paused {
                     state
                         .ghost_sources_pending_safe_landing
@@ -4222,9 +4221,7 @@ async fn advance_and_dispatch_animation_frame(ctx: &mut EventLoopCtx<'_>, delta_
                     state.ghost_handles.clear();
                 }
 
-                if state.drag_state.is_none() {
-                    state.finish_sticky_animation_landing(landing_suppress_focus_resync);
-                }
+                state.finish_sticky_animation_landing(landing_suppress_focus_resync);
             });
         }
         debug!("All animations complete");
@@ -4236,22 +4233,17 @@ async fn handle_focus_follows_mouse(
     request: events::FocusFollowsMouseRequest,
 ) {
     let mut state = ctx.state.lock().await;
-    if request.generation != state.focus_follows_mouse_generation
-        || state.drag_state.is_some()
-        || state.resize_hwnd.is_some()
-    {
+    if request.generation != state.focus_follows_mouse_generation {
         return;
     }
     if state.config.behavior.focus_follows_mouse
         && !leopardwm_platform_win32::focus_lock_blocks_focus()
     {
-        // Leave unmanaged transient Windows system popups/flyouts (e.g. "Open
-        // with", Start/Search, Quick Settings, tray/calendar flyouts) alone:
-        // they run in separate system processes with no GW_OWNER link and
-        // auto-dismiss as soon as focus-follows-mouse foregrounds another window.
         #[cfg(not(test))]
         let foreground_hwnd = leopardwm_platform_win32::get_foreground_window();
-        #[cfg(not(test))]
+        #[cfg(test)]
+        let foreground_hwnd = None;
+        // System popups can dismiss on focus loss without an owner link.
         if let Some(fg) = foreground_hwnd {
             if state.find_window_workspace(fg).is_none()
                 && leopardwm_platform_win32::is_transient_system_popup(fg)
@@ -4276,7 +4268,6 @@ async fn handle_focus_follows_mouse(
                 // Skip when the foreground window is managed by LeopardWM so a managed
                 // dialog-like window (or a tiled window with WS_MAXIMIZEBOX stripped)
                 // never blocks hovering sibling windows of the same app.
-                #[cfg(not(test))]
                 if let Some(fg) = foreground_hwnd {
                     if state.find_window_workspace(fg).is_none()
                         && leopardwm_platform_win32::is_popup_of(fg, window_id)
@@ -4299,10 +4290,6 @@ async fn handle_focus_follows_mouse(
                 if !leopardwm_platform_win32::cursor_is_over_monitor_desktop(monitor_id) {
                     return;
                 }
-                #[cfg(not(test))]
-                let foreground_hwnd = leopardwm_platform_win32::get_foreground_window();
-                #[cfg(test)]
-                let foreground_hwnd = None;
                 if state.apply_focus_follows_mouse_monitor(monitor_id, foreground_hwnd) {
                     if let Some(ref mgr) = ctx.tray_manager {
                         let wc = state.all_managed_window_ids().len();
@@ -4416,11 +4403,6 @@ async fn handle_display_change_settled(ctx: &mut EventLoopCtx<'_>) {
     // constraints are invalidated for every settled work-area change.
     state.invalidate_display_change_constraints(needs_full);
     state.display_change_needs_full = false;
-    if needs_full {
-        // Topology/DPI changes and wake/reconnects can leave Chromium/Electron
-        // swap chains blank until they receive a real size delta.
-        state.post_animation_nudge_pending = true;
-    }
     state.handle_window_event(WindowEvent::DisplayChange);
     flush_drag_hint(&mut state, ctx.snap_hint_overlay);
     state.refresh_reduce_motion();
@@ -4531,6 +4513,7 @@ async fn finish_daemon_event(ctx: &mut EventLoopCtx<'_>, topmost: floating_topmo
     let (should_arm_idle_reapply, display_retry_generation) = {
         let mut state = ctx.state.lock().await;
         if topmost.reconciles(*ctx.animation_active) {
+            state.settle_strip_after_event();
             state.reconcile_floating_topmost(false);
         }
         let timer_needed = state.idle_layout_reapply_timer_needed();
@@ -4719,6 +4702,7 @@ fn acquire_window_ownership(timeout: std::time::Duration) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -4929,6 +4913,7 @@ async fn main() -> Result<()> {
 
     loop {
         let Some(event) = event_rx.recv().await else {
+            state.lock().await.skip_orderly_quit_recovery = true;
             break;
         };
         let topmost = floating_topmost::AfterEvent::before(&event, *ctx.animation_active);
@@ -5086,21 +5071,4 @@ async fn main() -> Result<()> {
 
     info!("LeopardWM daemon shutting down.");
     Ok(())
-}
-
-#[cfg(test)]
-mod display_change_debounce_tests {
-    use super::{display_change_debounce_ms, MONITOR_REMOVAL_GRACE_MS};
-
-    #[test]
-    fn monitor_drop_uses_grace_period_and_reconnect_uses_normal_debounce() {
-        assert_eq!(display_change_debounce_ms(true, Some(2), 3), 180);
-        assert_eq!(
-            display_change_debounce_ms(false, Some(2), 3),
-            MONITOR_REMOVAL_GRACE_MS
-        );
-        assert_eq!(display_change_debounce_ms(false, Some(3), 3), 500);
-        assert_eq!(display_change_debounce_ms(false, Some(4), 3), 500);
-        assert_eq!(display_change_debounce_ms(false, None, 3), 500);
-    }
 }

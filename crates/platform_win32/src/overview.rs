@@ -23,8 +23,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_UP,
+    GetActiveWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE,
+    VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -55,11 +55,26 @@ pub enum OverviewEvent {
         binding_generation: Option<u64>,
     },
     /// Dismiss the overview without acting (Esc, backdrop click, focus loss).
+    /// The strip layout sends it only for focus loss.
     Dismissed { cycle: u64 },
     /// A daemon-requested close finished hiding the overlay. It carries no
     /// action: it wakes the daemon so it re-derives what the overlay level
     /// suppresses.
     CloseFinished,
+    /// Move the focus one step; the overview stays open (strip layout). The
+    /// generations mean the same as in `MoveWindow`.
+    Navigate {
+        direction: OverviewDirection,
+        generation: u32,
+        binding_generation: Option<u64>,
+    },
+    /// Make the workspace (0-based) active; the overview stays open (strip layout).
+    FocusWorkspace(usize),
+    /// Go to the previous or next workspace on the strip; the overview stays
+    /// open (strip layout).
+    StepWorkspace { forward: bool },
+    /// Close where the focus is now (strip layout: Enter, Esc, backdrop click).
+    Close { cycle: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,9 +104,9 @@ pub enum OverviewAction {
     Noop,
 }
 
-const OVERVIEW_MOVE_UP: u16 = 0x100;
-const OVERVIEW_MOVE_DOWN: u16 = 0x101;
-const OVERVIEW_NOOP: u16 = 0x102;
+pub(crate) const OVERVIEW_MOVE_UP: u16 = 0x100;
+pub(crate) const OVERVIEW_MOVE_DOWN: u16 = 0x101;
+pub(crate) const OVERVIEW_NOOP: u16 = 0x102;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OverviewInput {
@@ -123,9 +138,9 @@ impl OverviewInput {
 /// A key in the overlay's input queue. `binding` is the binding generation a
 /// mapped hotkey was decided under; native keys carry none and are never stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InputKey {
-    key: u16,
-    binding: Option<u64>,
+pub(crate) struct InputKey {
+    pub(crate) key: u16,
+    pub(crate) binding: Option<u64>,
 }
 
 impl From<u16> for InputKey {
@@ -137,10 +152,10 @@ impl From<u16> for InputKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OverviewInputTarget {
     hwnd: isize,
-    generation: u32,
+    pub(crate) generation: u32,
 }
 
-struct OverviewInputSession {
+pub(crate) struct OverviewInputSession {
     hwnd: AtomicIsize,
     generation: AtomicU32,
 }
@@ -153,7 +168,7 @@ impl OverviewInputSession {
         }
     }
 
-    fn acquire(&self, hwnd: isize) {
+    pub(crate) fn acquire(&self, hwnd: isize) {
         self.hwnd.store(0, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.hwnd.store(hwnd, Ordering::SeqCst);
@@ -191,7 +206,7 @@ impl OverviewInputSession {
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn target(&self) -> Option<OverviewInputTarget> {
+    pub(crate) fn target(&self) -> Option<OverviewInputTarget> {
         let generation = self.generation.load(Ordering::SeqCst);
         let hwnd = self.hwnd.load(Ordering::SeqCst);
         (hwnd != 0 && generation == self.generation.load(Ordering::SeqCst))
@@ -203,7 +218,7 @@ impl OverviewInputSession {
             .is_some_and(|target| target.generation == generation)
     }
 
-    fn posted_key(
+    pub(crate) fn posted_key(
         &self,
         visible: bool,
         target: OverviewInputTarget,
@@ -213,7 +228,7 @@ impl OverviewInputSession {
     }
 }
 
-static INPUT_SESSION: OverviewInputSession = OverviewInputSession::new();
+pub(crate) static INPUT_SESSION: OverviewInputSession = OverviewInputSession::new();
 
 /// O(1), lock-free: the keyboard hook must never wait for overview rendering.
 pub(crate) fn input_target() -> Option<OverviewInputTarget> {
@@ -231,7 +246,7 @@ pub fn is_input_session_current(generation: u32) -> bool {
 }
 
 fn release_input() {
-    INPUT_SESSION.release();
+    release_input_session();
     let states: Vec<Arc<Mutex<OverviewState>>> = OVERLAY_STATES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -245,6 +260,10 @@ fn release_input() {
             .cancel_pending_input();
     }
     crate::keyboard_hook::clear_overview_press_ownership();
+}
+
+pub(crate) fn release_input_session() {
+    INPUT_SESSION.release();
 }
 
 /// Cancel pending keyboard moves on every overlay except `keep`. Used when
@@ -282,7 +301,11 @@ fn encode_input(target: OverviewInputTarget, input: OverviewInput) -> (WPARAM, L
     )
 }
 
-fn decode_input(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> (OverviewInputTarget, InputKey) {
+pub(crate) fn decode_input(
+    hwnd: HWND,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> (OverviewInputTarget, InputKey) {
     let binding = (wparam.0 >> BINDING_SHIFT) as u64;
     (
         OverviewInputTarget {
@@ -496,10 +519,12 @@ const WM_QUIT_OVERVIEW_THREAD: u32 = WM_USER + 5;
 /// must run on the overlay's own thread so WM_TIMER lands in its queue.
 const WM_OVERVIEW_START_ANIM: u32 = WM_USER + 6;
 
-const WM_OVERVIEW_NAVIGATE: u32 = WM_USER + 7;
+pub(crate) const WM_OVERVIEW_NAVIGATE: u32 = WM_USER + 7;
 const WM_OVERVIEW_REPLAY_INPUT: u32 = WM_USER + 8;
 const WM_OVERVIEW_SNAPSHOT_READY: u32 = WM_USER + 9;
 const WM_OVERVIEW_CREATE_WINDOW: u32 = WM_USER + 10;
+const WM_OVERVIEW_CLAIM_INPUT: u32 = WM_USER + 11;
+const WM_OVERVIEW_USER_CLOSE: u32 = WM_USER + 12;
 
 const ANIM_TIMER_ID: usize = 1;
 
@@ -1493,11 +1518,12 @@ pub struct OverviewOverlay {
 impl OverviewOverlay {
     /// Create the overview overlay on a background thread. `event_tx`
     /// receives an [`OverviewEvent`] for every user action.
-    #[cfg_attr(test, allow(unused_variables))] // the cfg(test) panic makes the param unused
     pub fn new(event_tx: mpsc::Sender<OverviewEvent>) -> Result<Self, Win32Error> {
         #[cfg(test)]
-        panic!("OverviewOverlay::new spawns a top-level interactive window; gate the call behind cfg(test)");
-        #[allow(unreachable_code)]
+        assert!(
+            crate::test_desktop::on_private_desktop(),
+            "OverviewOverlay::new spawns a top-level interactive window; private desktop is required in tests"
+        );
         {
             let (tx, rx) = mpsc::channel::<Result<(isize, u32), Win32Error>>();
             let thread = std::thread::Builder::new()
@@ -2088,11 +2114,7 @@ fn plan_overlay_update(
 /// Point keyboard input at `hwnd` only if `cycle` is still open and input
 /// still belongs to `from`. Prevents a refresh from taking focus back after
 /// the user closes Overview or picks another monitor.
-fn transfer_overlay_input_if_unchanged(
-    from: OverviewInputTarget,
-    hwnd: HWND,
-    cycle: u64,
-) -> bool {
+fn transfer_overlay_input_if_unchanged(from: OverviewInputTarget, hwnd: HWND, cycle: u64) -> bool {
     let Some(shared) = state_arc(hwnd) else {
         return false;
     };
@@ -2109,17 +2131,20 @@ fn transfer_overlay_input_if_unchanged(
             return false;
         };
         s.input_generation = Some(generation);
+        drop(s);
+        // Cancel pending input on the previous owner while still holding the
+        // gate so a third monitor claiming input in between cannot lose its
+        // new generation and queued keys.
+        cancel_pending_input_except(hwnd.0 as isize);
         true
     };
-    if transferred {
-        cancel_pending_input_except(hwnd.0 as isize);
-        if is_cycle_open(cycle)
-            && INPUT_SESSION
-                .target()
-                .is_some_and(|target| target.hwnd == hwnd.0 as isize)
-        {
-            let _ = crate::set_foreground_window(hwnd.0 as u64);
-        }
+    if transferred
+        && is_cycle_open(cycle)
+        && INPUT_SESSION
+            .target()
+            .is_some_and(|target| target.hwnd == hwnd.0 as isize)
+    {
+        let _ = crate::set_foreground_window(hwnd.0 as u64);
     }
     transferred
 }
@@ -2151,7 +2176,7 @@ fn show_single_window(
             tracing::warn!("Could not apply overview acrylic tint");
         }
     }
-    let (animate, took_over_input) = {
+    let animate = {
         let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
         if require_open_cycle && !is_cycle_open(cycle) {
             return false;
@@ -2220,14 +2245,17 @@ fn show_single_window(
             took_over_input = INPUT_SESSION.acquire_if_changed(hwnd.0 as isize);
             s.input_generation = INPUT_SESSION.target().map(|target| target.generation);
         }
-        (s.anim.is_some(), took_over_input)
+        let animate = s.anim.is_some();
+        drop(s);
+        if took_over_input {
+            // Cancel pending input on whichever overlay owned keyboard input
+            // before this one while still holding the gate, so a third monitor
+            // claiming input in between cannot lose its new generation and
+            // queued keys.
+            cancel_pending_input_except(hwnd.0 as isize);
+        }
+        animate
     };
-    if took_over_input {
-        // Cancel pending input on whichever overlay owned keyboard input
-        // before this one: the new generation invalidates its in-flight move
-        // reply, and leaving `pending_move` set would keep its keys queued.
-        cancel_pending_input_except(hwnd.0 as isize);
-    }
     if require_open_cycle && !is_cycle_open(cycle) {
         return false;
     }
@@ -2576,10 +2604,13 @@ fn start_close(s: &mut OverviewState, target_workspace: Option<usize>, notify: b
 /// At most one animating window carries `notify = true` so `Dismissed { cycle }`
 /// fires once when the zoom-out completes; if no overlay animates, `Dismissed`
 /// is sent immediately after hiding any visible windows.
-fn user_close_all(_trigger_hwnd: HWND) {
+fn user_close_all(expected_cycle: Option<u64>) {
     let (cycle, started_hwnds, non_animatable_hwnds, any_already_closing) = {
         let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
         let cycle = OVERVIEW_CYCLE.load(Ordering::SeqCst);
+        if expected_cycle.is_some_and(|expected| !is_cycle_open(expected)) {
+            return;
+        }
         mark_cycle_closing(cycle);
         release_input();
         let hwnds = all_overlay_hwnds();
@@ -2610,7 +2641,12 @@ fn user_close_all(_trigger_hwnd: HWND) {
                 CloseStart::NotAnimatable => non_animatable_hwnds.push(hwnd),
             }
         }
-        (cycle, started_hwnds, non_animatable_hwnds, any_already_closing)
+        (
+            cycle,
+            started_hwnds,
+            non_animatable_hwnds,
+            any_already_closing,
+        )
     };
 
     let had_non_animatable = !non_animatable_hwnds.is_empty();
@@ -3292,7 +3328,7 @@ fn dispatch_input_result(hwnd: HWND, result: OverviewInputResult) -> bool {
     match result {
         OverviewInputResult::Pass => return false,
         OverviewInputResult::Consumed => {}
-        OverviewInputResult::Close => user_close_all(hwnd),
+        OverviewInputResult::Close => user_close_all(None),
         OverviewInputResult::Event(event) => send_event(event),
         OverviewInputResult::Repaint => {
             render_overlay(hwnd);
@@ -3335,7 +3371,7 @@ fn handle_mouse_button(hwnd: HWND, x: i32, y: i32, middle: bool) {
             monitor_id,
             workspace_index: ws_idx,
         }),
-        (None, None) => user_close_all(hwnd),
+        (None, None) => user_close_all(None),
     }
 }
 
@@ -3390,31 +3426,37 @@ unsafe extern "system" fn overview_wnd_proc(
     match msg {
         WM_ACTIVATE => {
             // Pull keyboard focus to the overlay when it becomes the
-            // foreground window (SetFocus is same-thread-legal here) and
-            // aim the keyboard-hook input session at this monitor's overlay.
+            // foreground window (SetFocus is same-thread-legal here), then
+            // post the gated input claim so a synchronous WM_ACTIVATE during
+            // on_anim_tick's ShowWindow(SW_HIDE) cannot re-enter OPEN_CLOSE_GATE.
             if wparam.0 & 0xFFFF != WA_INACTIVE as usize {
                 let _ = SetFocus(Some(hwnd));
-                let took_over_input = match state_arc(hwnd) {
-                    Some(shared) => {
-                        let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
-                        let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
-                        let visible =
-                            s.visible && !is_closing_state(&s) && is_cycle_open(s.cycle);
-                        let took = visible && INPUT_SESSION.acquire_if_changed(hwnd.0 as isize);
-                        if visible {
-                            s.input_generation =
-                                INPUT_SESSION.target().map(|target| target.generation);
-                        }
-                        took
+                crate::window_ops::record_post_message("overview::claim_input", hwnd);
+                if let Err(error) =
+                    PostMessageW(Some(hwnd), WM_OVERVIEW_CLAIM_INPUT, WPARAM(0), LPARAM(0))
+                {
+                    tracing::warn!("Failed to post overview input claim: {error}");
+                }
+            }
+            LRESULT(0)
+        }
+        WM_OVERVIEW_CLAIM_INPUT => {
+            if unsafe { GetActiveWindow() } == hwnd {
+                if let Some(shared) = state_arc(hwnd) {
+                    let _gate = OPEN_CLOSE_GATE.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    let visible = s.visible && !is_closing_state(&s) && is_cycle_open(s.cycle);
+                    let took = visible && INPUT_SESSION.acquire_if_changed(hwnd.0 as isize);
+                    if visible {
+                        s.input_generation = INPUT_SESSION.target().map(|target| target.generation);
                     }
-                    None => false,
-                };
-                // Cancel pending input on the overlay we took input FROM
-                // before touching this overlay's state: the new generation
-                // invalidates its in-flight move reply, and leaving
-                // `pending_move` set would keep its keys queued forever.
-                if took_over_input {
-                    cancel_pending_input_except(hwnd.0 as isize);
+                    drop(s);
+                    // Cancel pending input on the previous owner while still
+                    // holding the gate so a third monitor claiming input in
+                    // between cannot lose its new generation and queued keys.
+                    if took {
+                        cancel_pending_input_except(hwnd.0 as isize);
+                    }
                 }
             }
             LRESULT(0)
@@ -3422,23 +3464,32 @@ unsafe extern "system" fn overview_wnd_proc(
         WM_KILLFOCUS => {
             // Focus moving to another monitor's overview overlay keeps the
             // multi-monitor overview open.
-            if is_overview_hwnd(wparam.0 as isize)
-                || !state_arc(hwnd).is_some_and(|shared| {
-                    shared
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .dismisses_on_focus_loss()
-                })
-            {
+            if is_overview_hwnd(wparam.0 as isize) {
                 return LRESULT(0);
             }
+            let Some(cycle) = state_arc(hwnd).and_then(|shared| {
+                let s = shared.lock().unwrap_or_else(|p| p.into_inner());
+                s.dismisses_on_focus_loss().then_some(s.cycle)
+            }) else {
+                return LRESULT(0);
+            };
             release_input();
-            // Click-away: overlay-owned animated close, but only while
-            // logically visible — hide() clears the flag first so
-            // daemon-driven hides don't echo a second Dismissed. During a
-            // close the daemon's own focus switch steals focus: not a
-            // dismissal (start_close returns AlreadyClosing).
-            user_close_all(hwnd);
+            // Post the group close with this window's cycle so a synchronous
+            // WM_KILLFOCUS cannot re-enter OPEN_CLOSE_GATE and a stale focus
+            // loss cannot dismiss a reopened overview.
+            crate::window_ops::record_post_message("overview::user_close", hwnd);
+            if let Err(error) = PostMessageW(
+                Some(hwnd),
+                WM_OVERVIEW_USER_CLOSE,
+                WPARAM(0),
+                LPARAM(cycle as isize),
+            ) {
+                tracing::warn!("Failed to post overview user close: {error}");
+            }
+            LRESULT(0)
+        }
+        WM_OVERVIEW_USER_CLOSE => {
+            user_close_all(Some(lparam.0 as u64));
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1), // double-buffered WM_PAINT, no erase
@@ -7329,3 +7380,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;

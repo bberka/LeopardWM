@@ -62,7 +62,7 @@ A few deliberate **non-features**, so you know what you're getting:
 - **PowerToys Shortcut Guide export** — `lwm query hotkeys` lists effective bindings; `lwm export-shortcut-guide` writes a user manifest (stdout, `--output PATH`, or `--install`)
 - Smooth scroll animations with layout transition effects (vsync-locked)
 - Touchpad gestures with configurable swipe actions
-- Drag-and-drop — drag a window onto a column to merge it in; Shift+drag to reorder columns or move a column to another monitor or row. Set `plain_drag_action = "reorder"` under `[behavior]` to swap these gestures. Set `drag_modifier` under `[behavior]` (or in Settings → Behavior → Drag modifier, e.g. `"Win"`, `"Alt"`, `"Alt+Shift"`; `"none"` by default) to drag a window from anywhere inside it while holding those modifiers instead of grabbing the title bar.
+- Drag-and-drop — drag a window onto a column to merge it in; Shift+drag to reorder columns or move a column to another monitor or row. Set `plain_drag_action = "reorder"` under `[behavior]` to swap these gestures. Set `drag_modifier` under `[behavior]` (or in Settings → Behavior → Drag modifier, e.g. `"Win"`, `"Alt"`, `"Alt+Shift"`; `"none"` by default) to drag a window from anywhere inside it while holding those modifiers instead of grabbing the title bar. Left and right names such as `RWin` or `LShift` work as they do in hotkeys, `Alt` means the left Alt key, and a Shift required by `drag_modifier` does not flip `plain_drag_action`.
 - **Tabbed columns** — toggle a column between vertical-stack and tab-strip mode (`Ctrl+Alt+T`); only the active tab fills the column rect, the rest sit in a clickable strip above
 - **Scratchpad** — stash the focused window out of the layout (`Ctrl+Alt+Shift+S`) and summon it back as a floating, centered overlay on demand (`Ctrl+Alt+S`); stash it again to release it back to tiling
 - **Sticky windows** — pin a window (`Ctrl+Alt+Y`) so it follows you across workspaces, keeping its current mode: a tiled window stays tiled (a column you can cycle to), a floating window stays a floating overlay
@@ -166,6 +166,29 @@ Start the daemon:
 
 A default config is created automatically at `%APPDATA%\leopardwm\config\config.toml`. Customize via the tray icon → Settings, or edit the file directly.
 
+To automatically size columns per row, set `auto_column_width = true` and
+`auto_column_widths = [1.0, 0.5, 0.3333333333333333]` under `[layout]`.
+The three fractions apply to one, two, or three or more active columns.
+Set `center_columns = "single"` to center a single column. Widths
+are recalculated when the row composition or viewport changes while all active
+columns use automatic widths. A manually resized active column preserves the
+row's arrangement; newly opened columns use the configured default width.
+Use **Ctrl+Alt+0** (`lwm equalize-widths`) to clear manual widths in the focused
+row and reapply automatic widths. With automatic sizing disabled, the command
+keeps its usual equalization behavior. Floating and minimized-only windows do
+not count as active columns. When `single_column_full_width = true` is also
+enabled, a row's lone active column fills the viewport without overwriting its
+stored width—even when the first `auto_column_widths` fraction is less than
+`1.0`—unless it is explicitly resized while alone. With multiple active
+columns, automatic sizing still applies while respecting manual widths, and
+**Ctrl+Alt+0** (`lwm equalize-widths`) clears both the manual width state and
+the single-column fill pause in the focused row.
+
+A `window_rules` `column_width` applied to a new standalone column also takes
+priority over automatic sizing until the row is reset. When a window joins an
+existing stack, the stack keeps its current width and width policy. Automatic
+re-admission still prefers a remembered width over the initial rule width.
+
 By default, resizing a tiled window with the mouse snaps to width and height presets. Set `mouse_resize = "free"` under `[layout]`, or choose Free under Settings → Layout → Mouse resize, to keep the dragged size instead.
 
 By default, partially visible tiled columns can overlap another monitor. Set `offscreen_mode = "park"` under `[layout]`, or choose Park off-screen under Settings → Layout → Off-screen columns, to move columns that would overlap another monitor outside the virtual screen. Oversized columns retain the default behavior.
@@ -179,6 +202,12 @@ Set `new_window_monitor = "focused"` under `[behavior]` or choose Settings → B
 Most hotkeys use `Ctrl+Alt` as the base modifier. Layered pattern: base = focus, +Shift = move, +Win = monitor scope. Every hotkey is rebindable in `config.toml`. Combos Windows reserves (like `Win+Ctrl+Arrow`) can't be bound directly, but the opt-in **Reclaim Windows-reserved shortcuts** setting lets you use them anyway.
 
 Punctuation bindings accept `-`, `=`, `,`, `.`, `[`, `]`, `;`, `/`, `` ` ``, `\`, and `'`, or the word tokens `Minus`, `Equals`, `Comma`, `Period`, `Bracket_Left`, `Bracket_Right`, `Semicolon`, `Slash`, `Backtick`, `Backslash`, and `Apostrophe`. Each punctuation binding matches the Windows virtual key for that symbol on a US English layout. On other keyboard layouts, that key can be in a different place. The Settings shortcut recorder saves the key you press on any layout, using its US-layout symbol as the saved name.
+
+In the config file, a hotkey can also name one side of a modifier: `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin` or `RWin`, for example `RAlt+H`. `Ctrl`, `Shift` and `Win` match either side, and `Alt` means left Alt, the same as `LAlt`. If a general and a one-sided hotkey match the same keys, the one-sided one wins.
+
+On keyboard layouts with AltGr, Windows reports AltGr as left Ctrl plus right Alt. `RAlt+H` still works there, but if `Ctrl+RAlt+H` is also set, that one wins. When an `RAlt` hotkey matches, it runs instead of typing the AltGr character. On other layouts, left Ctrl plus right Alt also triggers an `RAlt` hotkey when no hotkey with `Ctrl` matches.
+
+The Settings shortcut recorder does not record which side you press, and it ignores right Alt, so set these hotkeys in the config file. The PowerToys Shortcut Guide export skips one-sided hotkeys with a warning, except `LAlt`, which it exports as `Alt`.
 
 | Key | Action |
 |---|---|
@@ -236,6 +265,7 @@ Settings gesture menus:
 | `focus_floating` / `focus_tiling` | Focus the remembered floating window / return focus to the tiled layer |
 | `switch_focus_floating_tiling` | Switch focus between the floating and tiled layers |
 | `focus_row_up` / `focus_row_down` | Focus the row above / below |
+| `focus_monitor_next` | Focus the next monitor left to right, then top to bottom, wrapping around |
 | `move_window_to_row_up` / `move_window_to_row_down` | Move the focused window to the row above / below |
 | `scroll_left` / `scroll_right` | Move the strip viewport left / right by 100 px without changing focus |
 | `nudge_left` / `nudge_right` | Move a floating window or shift tiled windows left / right by `move_step` |
@@ -246,7 +276,7 @@ Settings gesture menus:
 `focus_prev`. Hold `[hotkeys].scroll_modifier` (Ctrl+Alt by default) while using
 the mouse wheel to run them. Set `[hotkeys] scroll_modifier = "none"` to turn
 modifier-wheel navigation off, or clear the scroll modifier in Settings. An
-empty or unrecognized config value falls back to Ctrl+Alt. This does not disable
+empty or unrecognized config value falls back to Ctrl+Alt. It accepts general modifiers (`Ctrl`, `Alt`, `Shift`, `Win`), not side-specific keys such as `LAlt` or `RCtrl`. This does not disable
 other wheel gestures or swipes. For small window moves instead, set:
 
 ```toml
@@ -404,9 +434,20 @@ To edit or add a catalog, see [Translating LeopardWM](CONTRIBUTING.md#translatin
 
 **Overview background tint** — set `[overview] background_opacity = 120` to adjust the backdrop tint from 0 (least tint) to 255 (most tint). Without blur, 0 still keeps a minimal dim so the backdrop stays clickable. Omit the setting to keep the original defaults. Reload the config and reopen the overview to apply a change. Acrylic transparency requires Windows transparency effects to be enabled; the appearance also depends on Windows' backdrop rendering. Set `[overview] all_monitors = true` to show the overview on every connected monitor simultaneously (each displaying its own non-empty workspaces) instead of only the focused monitor.
 
+**Overview layout** — choose **Settings → Behavior → Overview layout**, or set `layout = "strip"` under `[overview]`, to zoom the whole desktop out instead of opening the map (`"grid"`, the default). The strip stacks all nine workspaces vertically, each at its own scroll position, or leaves out the empty ones, except the one you are on, when `skip_empty_workspaces` is on. In the strip, the arrow keys, your configured focus bindings, digits and the wheel move the real focus right away, so Enter and Esc both close it where you are. Shift+wheel or horizontal scrolling moves between columns, and your configured `move_window_up` / `move_window_down` bindings take you along to the other workspace. `zoom` and `backdrop_color` only affect the strip; `render`, `background_opacity`, and `all_monitors` only affect the grid. Everything outside the active view is dimmed with `backdrop_color`, except in high-contrast mode. When there's room, the strip shows each workspace's number (and configured name) above its top-left corner and emphasizes the current one. Saving Settings or reloading the config applies the next time you open the overview.
+
+```toml
+[overview]
+layout = "strip"
+zoom = 0.5                 # size of a workspace, 0.1 to 0.75
+backdrop_color = "262626"  # color around the workspaces, without the #
+```
+
 **Settings → Layout → Center columns**, or `[layout] center_columns`, chooses `"off"` (default), `"single"` (center the only active column when it fits), or `"fit"` (center each row's active columns together while they fit). This applies with every `centering_mode` and `center_past_edges` setting; minimized-only columns and floating windows do not count. With `center_past_edges` enabled, edge alignment can also scroll past the strip ends. In fit mode, aligning left or right temporarily releases centering until the row layout changes. The legacy `center_single_column` key is still read, but `center_columns` takes precedence when both are present.
 
 **Fit unfocused columns** — set `fit_unfocused = true` under `[layout]` to shrink a partially visible, unfocused column to the visible part of the viewport instead of letting it overflow onto a neighboring monitor. The column gets its normal width back when focused, so a 100% column is full-screen again. Columns narrower than 100 px after clipping, and columns fully off-screen, are left alone. Fitting is also skipped when an app's minimum width for the column is wider than the visible part. Default `false`. Config-only; works best with `centering_mode = "just_in_view"`. Set `focus_follows_mouse_skip_shrunk = true` under `[behavior]` to ignore hover focus on a column while it is shrunk (click it to focus and restore its width); a skipped window is not re-checked if it later scrolls to full width until the pointer leaves and returns.
+
+**Single column full width** — set `single_column_full_width = true` under `[layout]` to fill each row when it has one active tiled column. Its saved width returns when another active column opens; manually resizing it pauses filling until an active column opens or closes. Restarting LeopardWM also ends the manual resize pause. Minimized-only columns and floating windows do not count. Default `false`; config-only.
 
 **Per-monitor default width** — `default_width_preset` picks the width new columns open at. Set `secondary_default_width_preset` (1-based index into `width_presets`) under `[layout]` to use a different preset on every monitor that is not the primary one, for example `width_presets = [0.5, 1.0]` with `default_width_preset = 1` and `secondary_default_width_preset = 2` for half width on the primary monitor and full width elsewhere. Unset (default) keeps the same preset everywhere. Applies to newly opened columns; existing columns keep their width.
 
@@ -448,13 +489,15 @@ Disabling the option, pausing, `lwm release-all-windows`, quitting and recovery 
 
 Set `focus_crosses_monitors = true` or `move_crosses_monitors = true` under `[behavior]`, or enable the corresponding Settings toggles, to focus the neighboring monitor or move the focused column there when a tiled horizontal command reaches the strip edge. Both default to false; floating focus is unchanged. `lwm move-to-monitor` and the `move_to_monitor_*` hotkeys still move one window. These horizontal options are independent of `workspace_edge_wrap`, which only affects vertical navigation and moves.
 
+Set `focus_wrap = true` under `[behavior]` or enable **Settings → Behavior → Wrap horizontal focus** (off by default) to make `focus_left` and `focus_right` wrap between the first and last column of the current row. Floating windows wrap among themselves. When `focus_crosses_monitors` is also on, focus from a tiled column goes to a neighboring monitor first and wraps only when there is none in that direction. This is independent of `workspace_edge_wrap`.
+
 Set `workspace_edge_wrap` under `[behavior]` or in Settings to `"off"` (default) to leave edge focus and moves on the current workspace, `"wrap"` to switch or move to the adjacent workspace and wrap between 1 and 9, or `"clamp"` to stop at workspace 1 and 9. Legacy `true` and `false` still mean `"wrap"` and `"off"` respectively.
 
 Set `skip_empty_workspaces = true` under `[behavior]` or enable **Settings → Behavior → Skip empty workspaces** (off by default) to skip empty slots on the same monitor. This applies to `workspace_next` / `workspace_prev`, which always wrap, and to `focus_down` / `focus_up` when `workspace_edge_wrap` switches workspaces. With clamp, focus stops at the first or last occupied workspace; if no other occupied workspace is reachable, it does nothing.
 
 `workspace_last` (Ctrl+Alt+backtick or `lwm workspace-last`) toggles back to the previously active workspace on the focused monitor, including empty workspaces. Each monitor has its own history, which starts empty when the daemon starts. The default binding uses the `VK_OEM_3` virtual key, so its physical key can differ on non-US keyboard layouts.
 
-Tiled, floating, and minimized managed windows count as occupancy; sticky windows do not. Explicit numbered selection, all move-to-workspace commands (including edge-wrap moves), overview, and horizontal focus are unchanged. Closing the last window does not automatically switch workspaces. Moving it away switches only when following moved windows is enabled.
+Tiled, floating, and minimized managed windows count as occupancy; sticky windows do not. Explicit numbered selection, all move-to-workspace commands (including edge-wrap moves), the grid overview, and horizontal focus are unchanged. Closing the last window does not automatically switch workspaces. Moving it away switches only when following moved windows is enabled.
 
 Set `follow_window_to_workspace = true` under `[behavior]` or enable **Settings → Behavior → Follow moved windows** (off by default) to switch to the destination and keep focus on a window moved to another workspace. This also applies to moves at a workspace edge, but not overview drag.
 
@@ -620,6 +663,20 @@ With `[behavior] focus_follows_mouse = true`, set `focus_lock_modifier` to `"Ctr
 | Watchdog log | `%LOCALAPPDATA%\leopardwm\logs\leopardwm-watchdog.log` (previous: `leopardwm-watchdog.old.log`) |
 | Gesture capture | `%LOCALAPPDATA%\leopardwm\logs\leopardwm-gesture-capture.log` |
 
+### Editor validation (opt-in)
+
+Editors that use [Taplo](https://taplo.tamasfe.dev/) (such as VS Code's Even Better TOML) can check and autocomplete `config.toml` against [`config.schema.json`](config.schema.json). Add this line to the top of your `config.toml` if you want it (new configs do not add it automatically):
+
+```toml
+#:schema https://raw.githubusercontent.com/jcardama/LeopardWM/main/config.schema.json
+```
+
+When config definitions or validation rules change, regenerate `config.schema.json` with:
+
+```powershell
+cargo test -p leopardwm-daemon --bin leopardwm config::config_schema::regenerate_config_schema -- --ignored --exact
+```
+
 ## Architecture
 
 LeopardWM is a Rust workspace with five crates:
@@ -685,15 +742,6 @@ Windows with a title bar and minimize button but no resize frame or maximize but
 ## Open a window on a specific monitor
 
 Set `open_on_monitor` in a window rule to open matching windows on one monitor instead of where Windows places them. The value is `"primary"` or a display device name such as `"DISPLAY1"` (case and a leading `\\.\` are ignored; `lwm query workspaces` lists the device names). Combine it with `open_on_workspace` to pick the workspace on that monitor. If that monitor is not connected, the window opens as it normally would. Sticky windows and windows being restored to a remembered slot ignore it. Windows does not keep `DISPLAYn` numbers stable across docks, reconnects, or driver updates, so a rule matching a numbered display can stop matching or open on whichever screen now has that name; use `"primary"` when you mean the main screen.
-
-Set `minimize_on_blur_ms` in a window rule to minimize matching windows that long (in milliseconds) after they lose focus. It is off unless set, and nothing is minimized if the window has regained focus by then, so a popup or Alt-Tab flicker does not minimize it. It also works on `action = "ignore"` rules, which suits games:
-
-```toml
-[[window_rules]]
-match_executable = "PathOfExile.exe"
-action = "ignore"
-minimize_on_blur_ms = 500
-```
 
 ```toml
 [[window_rules]]

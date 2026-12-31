@@ -16,12 +16,17 @@ pub(crate) enum LayoutApplyOutcome {
 
 fn effective_column_widths(
     workspace: &leopardwm_core_layout::Workspace,
+    viewport_width: i32,
 ) -> impl Iterator<Item = i32> + '_ {
     workspace
         .rows()
         .iter()
-        .flat_map(|row| row.columns().iter())
-        .map(|column| workspace.effective_column_width(column))
+        .enumerate()
+        .flat_map(move |(row_idx, row)| {
+            row.columns().iter().map(move |column| {
+                workspace.effective_column_width(row_idx, column, viewport_width)
+            })
+        })
 }
 
 pub(crate) fn should_dispatch_visible_tiled_placement(
@@ -550,6 +555,93 @@ impl AppState {
         pending_apply_workers
     }
 
+    /// Shared target preparation for animated and immediate layout application.
+    /// Frames interpolate toward this geometry without recalculating automatic widths.
+    /// Preparing widths after ghost capture can change the target mid-transition;
+    /// use this same preparation before transition setup and immediate placement.
+    pub(crate) fn prepare_layout_geometry(&mut self) {
+        self.commit_pending_min_size_clears();
+        self.update_auto_column_widths();
+        self.reconcile_workspace_scroll_bounds();
+    }
+
+    /// A destination must be settled before its incoming slide rectangles are read.
+    /// Unlike a normal apply, always clamp its scroll, including JustInView mode.
+    pub(crate) fn prepare_workspace_geometry(
+        &mut self,
+        monitor: leopardwm_platform_win32::MonitorId,
+        index: usize,
+    ) {
+        let width = self.viewport_width_for(monitor);
+        if let Some(workspace) = self
+            .workspaces
+            .get_mut(&monitor)
+            .and_then(|workspaces| workspaces.get_mut(index))
+        {
+            workspace.commit_pending_min_size_clears();
+        }
+        self.auto_size_workspace(monitor, index);
+        if let Some(workspace) = self
+            .workspaces
+            .get_mut(&monitor)
+            .and_then(|workspaces| workspaces.get_mut(index))
+        {
+            workspace.reconcile_scroll_bounds(width);
+        }
+    }
+
+    fn detached_manual_drag_row(
+        &self,
+        monitor: leopardwm_platform_win32::MonitorId,
+        index: usize,
+    ) -> Option<usize> {
+        self.drag_state
+            .as_ref()
+            .filter(|drag| {
+                drag.is_tiled
+                    && drag.removed_from_source
+                    && drag.source_manual_width
+                    && drag.source_monitor == monitor
+                    && drag.source_workspace_idx == index
+            })
+            .map(|drag| drag.source_row)
+    }
+
+    fn auto_size_workspace(&mut self, monitor: leopardwm_platform_win32::MonitorId, index: usize) {
+        let width = self.viewport_width_for(monitor);
+        let auto_widths = self
+            .config
+            .layout
+            .auto_column_width
+            .then_some(self.config.layout.auto_column_widths);
+        let held_row = auto_widths
+            .is_some()
+            .then(|| self.detached_manual_drag_row(monitor, index))
+            .flatten();
+        if let Some(workspace) = self
+            .workspaces
+            .get_mut(&monitor)
+            .and_then(|workspaces| workspaces.get_mut(index))
+        {
+            match (auto_widths, held_row) {
+                (Some(widths), Some(row)) => {
+                    workspace.auto_size_columns_except_row(width, widths, row);
+                }
+                _ => {
+                    workspace.auto_size_columns(width, auto_widths);
+                }
+            }
+        }
+    }
+
+    fn update_auto_column_widths(&mut self) {
+        let monitor_ids: Vec<_> = self.workspaces.keys().copied().collect();
+        for monitor_id in monitor_ids {
+            let index = self.active_workspace_idx(monitor_id);
+            self.auto_size_workspace(monitor_id, index);
+        }
+    }
+
     pub(crate) fn send_animation_frame(
         &mut self,
         worker: &animation_worker::AnimationWorkerHandle,
@@ -775,8 +867,7 @@ impl AppState {
         // composition changes (add_window / insert_at / remove_window). Done
         // here rather than eagerly at the mutation site so that a timed-out /
         // paused apply path cannot leave constraints cleared indefinitely.
-        self.commit_pending_min_size_clears();
-        self.reconcile_workspace_scroll_bounds();
+        self.prepare_layout_geometry();
 
         self.clear_abandoned_compositor_repairs();
         let mut all_placements = self.collect_apply_placements();
@@ -1461,7 +1552,8 @@ impl AppState {
             };
             for workspace in workspaces {
                 if (workspace.center_columns() != leopardwm_core_layout::CenterColumns::Off
-                    || workspace.row_count() > 1)
+                    || workspace.row_count() > 1
+                    || workspace.single_column_full_width())
                     && workspace.fullscreen_window_id().is_none()
                 {
                     workspace.reconcile_scroll_bounds(monitor.work_area.width);
@@ -1496,9 +1588,9 @@ impl AppState {
                     clear(workspace);
                     continue;
                 }
-                let before: Vec<_> = effective_column_widths(workspace).collect();
+                let before: Vec<_> = effective_column_widths(workspace, viewport_width).collect();
                 clear(workspace);
-                if !effective_column_widths(workspace).eq(before) {
+                if !effective_column_widths(workspace, viewport_width).eq(before) {
                     if workspace.is_animating() || structural_transition_active {
                         workspace.ensure_focused_visible_animated(viewport_width);
                     } else {
@@ -1522,6 +1614,7 @@ impl AppState {
             else {
                 continue;
             };
+            let viewport_width = self.viewport_width_for(monitor_id);
             let usable_width = self
                 .workspaces
                 .get(&monitor_id)
@@ -1542,7 +1635,9 @@ impl AppState {
             {
                 prior_widths
                     .entry((monitor_id, workspace_idx))
-                    .or_insert_with(|| effective_column_widths(workspace).collect::<Vec<_>>());
+                    .or_insert_with(|| {
+                        effective_column_widths(workspace, viewport_width).collect::<Vec<_>>()
+                    });
                 workspace.set_window_min_width(violation.window_id, violation.min_width);
             }
         }
@@ -1558,7 +1653,7 @@ impl AppState {
             else {
                 continue;
             };
-            if effective_column_widths(workspace).eq(before) {
+            if effective_column_widths(workspace, viewport_width).eq(before) {
                 continue;
             }
             constraints_changed = true;
@@ -1665,6 +1760,7 @@ impl AppState {
                 self.show_border(hwnd);
             }
         }
+        self.refresh_live_reorder_drag_hint();
         self.update_tab_strip();
 
         // Deduplicate on layout structure, not interpolated frame positions.

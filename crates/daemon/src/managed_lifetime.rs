@@ -160,6 +160,7 @@ impl AppState {
         self.deferred_physical_landings.remove(&hwnd);
         self.deferred_compositor_nudge_windows.remove(&hwnd);
         leopardwm_platform_win32::clear_compositor_repair(hwnd);
+        self.pending_inactive_workspace_parks.remove(&hwnd);
         self.size_ignored_windows.remove(&hwnd);
         self.pending_maximized_admission_restores.remove(&hwnd);
         self.defocused_maximized_restore_attempts.remove(&hwnd);
@@ -170,6 +171,8 @@ impl AppState {
         self.post_admission_maximize_restore_eligible.remove(&hwnd);
         self.forget_recreated_window_lifetime(hwnd);
         self.left_insert_focus_reveal_guards.remove(&hwnd);
+        self.pending_unresponsive_focus
+            .take_if(|p| p.window_id == hwnd);
         self.managed_lifetime_admitted_at_event_ms.remove(&hwnd);
         leopardwm_platform_win32::forget_stale_frame_refresh(hwnd);
         self.managed_lifetime_tokens.remove(&hwnd)

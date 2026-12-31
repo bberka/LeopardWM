@@ -73,18 +73,42 @@ impl Workspace {
         }
     }
 
-    fn column_tiled_height(&self, column: &Column, row_height: i32, count: usize) -> (i32, i32) {
-        let reserve = if column.is_tabbed() {
-            self.tab_strip_reserve_px.max(0)
+    fn effective_tab_strip_reserve(&self, column: &Column, row_height: i32) -> i32 {
+        if !column.is_tabbed() {
+            return 0;
+        }
+        let reserve = self.tab_strip_reserve_px.max(0);
+        if reserve > 0 && row_height.saturating_sub(reserve) >= reserve {
+            reserve
         } else {
             0
-        };
+        }
+    }
+
+    fn column_tiled_height(&self, column: &Column, row_height: i32, count: usize) -> (i32, i32) {
+        let reserve = self.effective_tab_strip_reserve(column, row_height);
         let usable_height = row_height.saturating_sub(reserve).max(0);
         let gaps = self
             .gap
             .max(0)
             .saturating_mul(count.saturating_sub(1) as i32);
         (reserve, (usable_height - gaps).max(0))
+    }
+
+    /// Whether the tabbed column at `(row_idx, col_idx)` currently keeps its tab strip reserve.
+    pub fn column_has_tab_strip_room(
+        &self,
+        row_idx: usize,
+        col_idx: usize,
+        viewport: Rect,
+    ) -> bool {
+        let Some(row_height) = self.row_rects(viewport).get(row_idx).map(|r| r.height) else {
+            return false;
+        };
+        let Some(column) = self.column_for_row(row_idx, col_idx) else {
+            return false;
+        };
+        self.effective_tab_strip_reserve(column, row_height) > 0
     }
 
     /// Height available to the tiled windows in this window's column.
@@ -117,16 +141,20 @@ impl Workspace {
             return self.compute_fullscreen_placements(fs_wid, viewport, &offsets);
         }
 
-        self.compute_non_fullscreen_placements(viewport, &offsets, true)
+        self.compute_non_fullscreen_placements(viewport, &offsets, true, viewport.width)
     }
 
     /// Compute placements for the ENTIRE strip, ignoring scroll: viewport
     /// left is pinned to 0 for all rows and the caller supplies a viewport wide enough
     /// for every column, so nothing is marked off-screen. Used by the
     /// workspace overview to miniaturize the whole strip.
-    pub fn placements_for_full_strip(&self, viewport: Rect) -> Vec<WindowPlacement> {
+    pub fn placements_for_full_strip(
+        &self,
+        viewport: Rect,
+        real_viewport_width: i32,
+    ) -> Vec<WindowPlacement> {
         let offsets = vec![0; self.rows.len()];
-        self.compute_non_fullscreen_placements(viewport, &offsets, false)
+        self.compute_non_fullscreen_placements(viewport, &offsets, false, real_viewport_width)
     }
 
     /// Compute non-fullscreen placements for specific viewport-left offsets per row.
@@ -136,19 +164,20 @@ impl Workspace {
         viewport: Rect,
         viewport_lefts: &[i32],
         allow_fit_unfocused: bool,
+        real_viewport_width: i32,
     ) -> Vec<WindowPlacement> {
         let mut placements = Vec::new();
         let row_rects = self.row_rects(viewport);
 
-        for (row_idx, row) in self.rows.iter().enumerate() {
+        for row_idx in 0..self.rows.len() {
             let row_rect = row_rects.get(row_idx).copied().unwrap_or(viewport);
             let viewport_left = viewport_lefts.get(row_idx).copied().unwrap_or(0);
             self.compute_row_placements(
                 row_idx,
-                row,
                 row_rect,
                 viewport_left,
                 allow_fit_unfocused,
+                real_viewport_width,
                 &mut placements,
             );
         }
@@ -174,12 +203,14 @@ impl Workspace {
     fn compute_row_placements(
         &self,
         row_idx: usize,
-        row: &WorkspaceRow,
         row_rect: Rect,
         viewport_left: i32,
         allow_fit_unfocused: bool,
+        real_viewport_width: i32,
         placements: &mut Vec<WindowPlacement>,
     ) {
+        self.single_column_manual_for_row(row_idx);
+        let row = &self.rows[row_idx];
         let gap = self.gap.max(0);
         let outer_left = self.outer_gap_left.max(0);
 
@@ -191,7 +222,7 @@ impl Workspace {
         let mut current_x: i32 = 0;
 
         for (col_idx, column) in row.columns.iter().enumerate() {
-            let eff_width = self.effective_column_width(column);
+            let eff_width = self.effective_column_width(row_idx, column, real_viewport_width);
 
             let col_strip_x = current_x;
             let col_strip_right = col_strip_x.saturating_add(eff_width);
@@ -349,7 +380,7 @@ impl Workspace {
         let Some(column) = self.rows.get(row_idx).and_then(|r| r.columns.get(col_idx)) else {
             return false;
         };
-        let full = self.effective_column_width(column);
+        let full = self.effective_column_width(row_idx, column, viewport.width);
         self.compute_placements_animated(viewport)
             .iter()
             .find(|p| p.window_id == window_id)
@@ -374,7 +405,28 @@ impl Workspace {
             return self.compute_fullscreen_placements(fs_wid, viewport, &offsets);
         }
 
-        self.compute_non_fullscreen_placements(viewport, &offsets, true)
+        self.compute_non_fullscreen_placements(viewport, &offsets, true, viewport.width)
+    }
+
+    /// Compute the placements the workspace comes to rest at once its running
+    /// scroll animations finish.
+    pub fn compute_settled_placements(&self, viewport: Rect) -> Vec<WindowPlacement> {
+        let offsets: Vec<i32> = self
+            .rows
+            .iter()
+            .map(|r| {
+                r.active_animation
+                    .as_ref()
+                    .map_or(r.scroll_offset, |anim| anim.target())
+                    .round() as i32
+            })
+            .collect();
+
+        if let Some(fs_wid) = self.fullscreen_window {
+            return self.compute_fullscreen_placements(fs_wid, viewport, &offsets);
+        }
+
+        self.compute_non_fullscreen_placements(viewport, &offsets, true, viewport.width)
     }
 
     /// Compute placements when a window is fullscreen.
@@ -389,10 +441,16 @@ impl Workspace {
         viewport_lefts: &[i32],
     ) -> Vec<WindowPlacement> {
         if !self.contains_window(fs_wid) || self.minimized_windows.contains(&fs_wid) {
-            return self.compute_non_fullscreen_placements(viewport, viewport_lefts, true);
+            return self.compute_non_fullscreen_placements(
+                viewport,
+                viewport_lefts,
+                true,
+                viewport.width,
+            );
         }
 
-        let mut placements = self.compute_non_fullscreen_placements(viewport, viewport_lefts, true);
+        let mut placements =
+            self.compute_non_fullscreen_placements(viewport, viewport_lefts, true, viewport.width);
 
         for placement in &mut placements {
             if placement.window_id == fs_wid {

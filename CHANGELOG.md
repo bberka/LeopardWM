@@ -2,6 +2,44 @@
 
 All notable changes to LeopardWM will be documented in this file.
 
+## 0.5.0
+
+### Features
+
+- **Overview now has a strip layout.** Choose **Overview layout** in Settings or set `layout = "strip"` under `[overview]` to zoom the desktop out on the focused monitor with workspaces stacked vertically at their own scroll positions (`skip_empty_workspaces` leaves out empty ones). Arrow keys, focus bindings, digits, and the wheel move real focus right away so Enter and Esc both close where you are; Shift+wheel or horizontal scrolling moves between columns, and `move_window_up` / `move_window_down` take you along. `zoom` and `backdrop_color` configure the strip; `render`, `background_opacity`, and `all_monitors` apply to the grid layout only. Everything outside the active view is dimmed with `backdrop_color`, except in high-contrast mode. When there's room, the strip shows each workspace's number (and configured name) above its top-left corner and emphasizes the current one. Thanks to @ShawnChiu for the contribution. (#264, #267)
+- **Overview can now open on every monitor at once.** Set `all_monitors = true` under `[overview]`, and each monitor shows its own workspaces. Keyboard input goes to one monitor at a time, and closing Overview on any monitor closes it on all of them. Off by default. Thanks to @bberka for the contribution. (#236)
+- **You can now drag a window from anywhere inside it while holding a modifier.** Set `drag_modifier` under `[behavior]`, for example `Win` or `Alt+Shift`, or fill in **Drag modifier** in Settings. Left and right names such as `RWin` work too, and `Alt` means the left Alt key. A click without movement leaves the layout as it was. Off by default. Thanks to @bberka for the contribution. (#233)
+- **Columns can now be sized automatically by active column count per row.** Set `auto_column_width = true` and `auto_column_widths` under `[layout]` (defaults to `[1.0, 0.5, 0.3333333333333333]`). Manually resized columns preserve their row until **Ctrl+Alt+0** (`lwm equalize-widths`) resets it, and when `single_column_full_width = true` is also enabled, a lone active column fills without overwriting its stored width. Thanks to @vkravets for the contribution. (#257)
+
+### Fixes
+
+- **With `mouse_follows_focus` enabled, the pointer now follows the focused tiled window** after column/window moves, expels, and moves to adjacent rows. (#272)
+
+## 0.4.7
+
+### Features
+
+- **You can now cycle focus through your monitors.** Bind `focus_monitor_next` under `[hotkeys]` or run `lwm focus-monitor next` to move left to right, then top to bottom, wrapping back to the first monitor. No default shortcut is assigned. (#268)
+- **Focus left and right can now wrap around.** Set `focus_wrap = true` under `[behavior]`, or turn on **Wrap horizontal focus** in Settings, to go from the last column to the first and back. Floating windows wrap among themselves. If `focus_crosses_monitors` is also on, focus from a tiled column goes to a neighboring monitor first. Off by default. (#263)
+- **Hotkeys in the config file can now name the left or right modifier key.** Use `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `LShift`, `RShift`, `LWin` or `RWin` under `[hotkeys]`, for example `RAlt+H`. Existing hotkeys work as before. If a general and a one-sided hotkey match the same keys, the one-sided one wins. (#135)
+- **A single tiled column can fill its row.** Set `single_column_full_width = true` under `[layout]` to enable it. Off by default. (#254)
+- **Added `config.schema.json` for opt-in editor validation and autocomplete of `config.toml`.** (#262)
+
+### Improvements
+
+- **The focus border is now drawn faster** when focus moves to a window of a different size.
+
+### Fixes
+
+- **A frozen app no longer stalls LeopardWM** when you switch workspaces, change focus, open or move windows, use the scratchpad, or quit. Other windows and commands keep working, and the app's window catches up when it responds. If you focused the frozen app, it gets the focus once it responds, unless you've moved on. Quitting also brings back windows that were still off-screen, even when their app is frozen.
+- **With `mouse_follows_focus` enabled, the pointer now moves to the focused window's final position** after a workspace switch or a horizontal scroll, instead of the top-left corner of the screen. (#265)
+- **Windows in a stacked column no longer keep taking more height from neighboring windows on every layout pass.** (#212)
+- **Focus follows mouse no longer closes Windows popups such as Open with, Start, Search and Quick Settings** when the pointer moves over another window or an empty monitor. Thanks to @bberka for the report and the fix. (#270, #271)
+- **Tab strips now stay visible above background full-screen windows.** Each tab strip now sits just above its column instead of always jumping to the front, so a floating window in front of a column now also covers its tabs.
+- **The active window in a tabbed column now stays visible in very short rows.** When a row is too short for the strip and a matching active tab, the strip hides and returns once the row is tall enough. At fractional display scaling, the strip also stays inside its row.
+- **The highlight now follows the dragged column more reliably during a tiled drag.** It slides from a merge preview to a reorder instead of jumping, and it stays on the dragged column when a neighboring window closes or is minimized.
+- **The watchdog now starts and supervises the daemon even when its log folder or a log file is redirected or cannot be opened.** Redirected paths are still refused, and working log files keep recording.
+
 ## 0.4.6
 
 ### Fixes

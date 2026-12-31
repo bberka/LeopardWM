@@ -20,6 +20,7 @@ pub mod keyboard_hook;
 pub mod mouse_hook;
 pub mod overlay;
 pub mod overview;
+pub mod overview_strip;
 mod raw_touchpad;
 pub mod shell;
 pub mod snapshot;
@@ -58,8 +59,9 @@ pub use hotkeys::*;
 pub use keyboard_hook::*;
 pub use mouse_hook::*;
 pub use user_press::{
-    arm_drag_float, disarm_drag_float, install_mouse_press_hook, is_modifier_drag_active,
-    set_drag_modifier, user_press_count, MousePressHookHandle,
+    arm_drag_float, cancel_active_modifier_drag, disarm_drag_float, install_mouse_press_hook,
+    modifier_drag_stopped, set_drag_modifier, stop_modifier_drag, user_press_count,
+    MousePressHookHandle,
 };
 
 pub use elevation::{
@@ -71,30 +73,35 @@ pub use enumeration::{
     enumerate_windows, find_monitor_by_id, find_monitor_for_rect, get_primary_monitor,
     get_process_executable, get_window_info, get_window_title, is_excluded_tool_window_hwnd,
     is_excluded_topmost_popup_hwnd, is_excluded_window_class_hwnd, is_shell_desktop_window,
-    monitor_above, monitor_below, monitor_left_of, monitor_right_of, monitor_to_left,
-    monitor_to_right, monitors_by_position, TopLevelWindowIdCollection,
+    monitor_above, monitor_below, monitor_left_of, monitor_next, monitor_right_of,
+    monitor_to_left, monitor_to_right, monitors_by_position, TopLevelWindowIdCollection,
 };
 pub use event_hooks::{
     install_event_hooks, EventHookHandle, ModifierDragDrop, MoveStartCapture, WindowEvent,
 };
 pub use focus::{
-    close_window, current_event_time_ms, get_foreground_window, minimize_window_no_activate,
-    ms_since_last_user_input, raise_window_no_activate, restore_window_no_activate,
-    set_foreground_window, warp_cursor_to_window,
+    close_window, current_event_time_ms, cursor_warp_point_in_bounds, get_foreground_window,
+    minimize_window_no_activate, ms_since_last_user_input, raise_window_no_activate,
+    restore_minimized_window_no_activate_async, restore_window_no_activate, set_foreground_window,
+    set_foreground_window_detailed, set_foreground_window_if_responsive,
+    set_foreground_window_if_responsive_detailed, stack_behind_foreground, warp_cursor_to_point,
+    warp_cursor_to_window, window_answers_within, ForegroundRequestOutcome,
 };
 pub use placement::apply_cloak_state;
 pub use placement::clear_suspected_oversize;
 pub use placement::{
     apply_animation_placements, apply_display_change_placements, apply_placements,
-    clear_compositor_repair, clear_inset_cache, compositor_repair_pending, drain_ghost_cloaked,
-    dwm_cloak_window, dwm_uncloak_all, dwm_uncloak_window, forget_offscreen_placement,
-    get_window_frame_insets, get_window_invisible_insets, get_window_style_bits,
+    cancel_window_placement_moves, clear_compositor_repair, clear_inset_cache,
+    compositor_repair_pending, drain_ghost_cloaked, dwm_cloak_window, dwm_uncloak_all,
+    dwm_uncloak_window, forget_offscreen_placement, get_window_frame_insets,
+    get_window_invisible_insets, get_window_style_bits, is_marked_placement_owner,
     is_placement_cloaked, is_placement_parked, mark_ghost_cloaked,
-    nudge_uncloaked_sticky_compositor_windows, offscreen_placement_matches,
-    park_window_for_placement, pending_async_position, request_compositor_nudge,
-    set_dwm_transitions_disabled, stop_placement_mover, unmark_ghost_cloaked,
-    visible_rect_to_frame_rect, wait_for_animation_positions, ApplyPlacementsResult,
-    HeightViolation, PlacementCache, PlacementLanding, WidthViolation,
+    mark_placement_owner_if_unresponsive, nudge_uncloaked_sticky_compositor_windows,
+    offscreen_placement_matches, park_window_for_placement, park_windows_for_placement,
+    pending_async_position, request_compositor_nudge, set_dwm_transitions_disabled,
+    stop_placement_mover, unmark_ghost_cloaked, visible_rect_to_frame_rect,
+    wait_for_animation_positions, ApplyPlacementsResult, HeightViolation, PlacementCache,
+    PlacementLanding, WidthViolation,
 };
 pub use system::{
     are_animations_enabled, current_session_logon_epoch_seconds, get_system_highlight_color_bgr,
@@ -105,11 +112,13 @@ pub use types::{MonitorId, MonitorInfo, PlatformConfig, Win32Error, WindowInfo};
 pub use virtual_desktop::{is_window_on_current_virtual_desktop, warm_virtual_desktop_queries};
 pub use visibility::{
     cascade_windows, emergency_restore_windows, is_move_offscreen_sentinel_position,
-    is_move_offscreen_sentinel_rect, move_window_offscreen, position_window,
+    is_move_offscreen_sentinel_rect, move_window_offscreen, move_window_offscreen_with_identity,
+    move_windows_offscreen_with_identity, position_window, position_window_with_identity,
     queue_window_offscreen, restore_all_windows_moved_offscreen_best_effort,
-    restore_parked_windows_before_exit, restore_window_moved_offscreen,
-    restore_windows_moved_offscreen, restore_windows_moved_offscreen_and_uncloak,
-    uncloak_all_managed_windows, uncloak_all_visible_windows, ParkedRestore,
+    restore_managed_windows_for_orderly_quit, restore_parked_windows_before_exit,
+    restore_window_moved_offscreen, restore_windows_moved_offscreen,
+    restore_windows_moved_offscreen_and_uncloak, uncloak_all_managed_windows,
+    uncloak_all_visible_windows, ParkedRestore, PositionOutcome,
 };
 pub use window_identity::{
     clear_window_lifetime_token, read_managed_lifetime_token, read_window_lifetime_token,

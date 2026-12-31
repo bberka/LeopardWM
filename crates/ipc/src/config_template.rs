@@ -69,6 +69,9 @@ center_columns = "off"
 # Shrink partially visible, unfocused columns to the visible viewport width.
 # fit_unfocused = false
 
+# Fill a row with one active tiled column without changing its saved width.
+# single_column_full_width = false
+
 [appearance]
 # Settings, tray, and daemon notification language: bundled locale filename stem (default "en")
 language = "en"
@@ -143,6 +146,8 @@ focus_follows_mouse = false
 # Hold these keys and drag with the left mouse button anywhere inside a window
 # to move it (niri-style), instead of grabbing the title bar. Examples:
 # "Win", "Alt", "Alt+Shift". Exactly these modifiers must be held. "none" disables.
+# One-sided names ("LCtrl", "RAlt", "RWin", ...) work too; "Alt" means left Alt,
+# and a Shift required by it does not flip plain_drag_action.
 # drag_modifier = "none"
 
 # Taskbar buttons: "hide_offscreen" (default, hide inactive workspaces and
@@ -160,6 +165,7 @@ focus_follows_mouse = false
 # Skip empty workspaces for prev/next and edge-wrap focus on this monitor.
 # Tiled, floating and minimized windows count; sticky windows do not.
 # No other occupied workspace means no change. Window moves are unaffected.
+# The strip overview leaves them out as well.
 # skip_empty_workspaces = false
 
 # Switch to the destination workspace when moving the focused window.
@@ -170,11 +176,16 @@ focus_follows_mouse = false
 # focus_crosses_monitors = false
 # move_crosses_monitors = false
 
+# Wrap focus left/right between the ends of the current row, or between floating
+# windows. With focus_crosses_monitors on, a tiled column goes to a neighboring
+# monitor first.
+# focus_wrap = false
+
 # Floating move and keyboard or wheel nudge distance in logical pixels (1-1000).
 # move_step = 50
 
-# Warp the mouse cursor onto the focused window after a focus-navigation command
-# (the inverse of focus_follows_mouse). Default false.
+# Warp the mouse cursor onto the focused window after focus-navigation or tiled
+# move commands (the inverse of focus_follows_mouse). Default false.
 # mouse_follows_focus = false
 
 # When a window is fullscreen, carry fullscreen to the next focused window
@@ -219,21 +230,30 @@ easing = "ease_out"
 reduce_motion_on_battery = true
 
 [overview]
-# Workspace overview card bodies: "live" (default) shows DWM window
-# previews (last frame for windows on hidden workspaces); "snapshot"
+# Overview layout: "grid" (default) shows each workspace as a row of cards;
+# "strip" zooms the desktop out, with workspaces stacked vertically and each
+# at its own scroll position. Takes effect on next open.
+# layout = "grid"
+# Workspace overview card bodies (grid layout): "live" (default) shows DWM
+# window previews (last frame for windows on hidden workspaces); "snapshot"
 # shows a frame captured right before each window left the screen
 # (icon until one exists); "placeholder" keeps the static app-icon
 # bodies.
 # render = "live"
-# Background tint opacity: 0 (least tint) to 255 (most tint).
+# Background tint opacity (grid layout): 0 (least tint) to 255 (most tint).
 # Omit to retain each backdrop mode's default. Takes effect on next open.
 # Windows transparency effects must be enabled for acrylic translucency.
 # background_opacity = 120
+# Workspace size relative to the work area (strip layout), 0.1 to 0.75.
+# zoom = 0.5
+# Color around and between the workspaces (strip layout), as 6 hex digits
+# without a leading hash.
+# backdrop_color = "262626"
 
 [workspaces]
-# Optional display names for workspaces 1-9, by position. Shown in
-# `lwm query workspace` and pushed to bars over IPC. Leave an entry empty
-# ("") to keep that workspace's number. Omit the list to name nothing.
+# Optional display names for workspaces 1-9, by position. Shown in the
+# Overview, `lwm query workspace`, and pushed to bars over IPC. Leave an entry
+# empty ("") to keep that workspace's number. Omit the list to name nothing.
 # names = ["web", "code", "chat", "media"]
 
 [glazewm_compat]

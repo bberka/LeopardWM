@@ -28,6 +28,7 @@ impl AppState {
         ws.set_centering_mode(self.config.layout.centering_mode.into());
         ws.set_center_past_edges(self.config.layout.center_past_edges);
         ws.set_fit_unfocused(self.config.layout.fit_unfocused);
+        ws.set_single_column_full_width(self.config.layout.single_column_full_width);
         ws.set_center_columns(self.config.layout.center_columns.center_columns.into());
         ws.set_reduce_motion(self.reduce_motion);
         ws.set_scroll_animation(
@@ -199,6 +200,7 @@ impl AppState {
                         row.columns().len().hash(&mut hasher);
                         for column in row.columns() {
                             column.width().hash(&mut hasher);
+                            column.has_manual_width().hash(&mut hasher);
                             column.windows().len().hash(&mut hasher);
                             for &wid in column.windows() {
                                 wid.hash(&mut hasher);
@@ -386,6 +388,7 @@ impl AppState {
                 empty.set_centering_mode(self.config.layout.centering_mode.into());
                 empty.set_center_past_edges(self.config.layout.center_past_edges);
                 empty.set_fit_unfocused(self.config.layout.fit_unfocused);
+                empty.set_single_column_full_width(self.config.layout.single_column_full_width);
                 empty.set_center_columns(self.config.layout.center_columns.center_columns.into());
                 empty.set_reduce_motion(self.reduce_motion);
                 empty.set_scroll_animation(
@@ -568,6 +571,9 @@ impl AppState {
                         ws.set_centering_mode(self.config.layout.centering_mode.into());
                         ws.set_center_past_edges(self.config.layout.center_past_edges);
                         ws.set_fit_unfocused(self.config.layout.fit_unfocused);
+                        ws.set_single_column_full_width(
+                            self.config.layout.single_column_full_width,
+                        );
                         ws.set_center_columns(
                             self.config.layout.center_columns.center_columns.into(),
                         );
@@ -581,6 +587,8 @@ impl AppState {
                     ws_vec[ws_idx].set_center_columns(
                         self.config.layout.center_columns.center_columns.into(),
                     );
+                    ws_vec[ws_idx]
+                        .set_single_column_full_width(self.config.layout.single_column_full_width);
                     for (r_idx, saved_row) in ws_snapshot.workspace.rows().iter().enumerate() {
                         ws_vec[ws_idx].set_scroll_offset_for_row(r_idx, saved_row.scroll_offset());
                     }
