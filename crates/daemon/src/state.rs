@@ -638,8 +638,8 @@ pub(crate) struct AppState {
     /// column widths and shift partially-visible windows. Reset after the
     /// settle handler runs.
     pub(crate) display_change_needs_full: bool,
-    /// True while the console displays are powered off (`GUID_CONSOLE_DISPLAY_STATE == 0`).
-    /// Display-change reconciliation is deferred until the displays power back on so
+    /// True while the session's display is powered off (`GUID_SESSION_DISPLAY_STATUS == 0`).
+    /// Display-change reconciliation is deferred until the display powers back on so
     /// transient DisplayPort/HDMI disconnects during standby do not migrate or reset layouts.
     pub(crate) display_powered_off: bool,
     /// True while the interactive Windows session is locked (`WTS_SESSION_LOCK`).
@@ -648,6 +648,10 @@ pub(crate) struct AppState {
     /// Set when a display or work-area change arrived (or was pending) while
     /// `display_reconcile_deferred()` was true.
     pub(crate) display_change_deferred: bool,
+    /// Monotonic generation for `DaemonEvent::DisplayChangeSettled`. Bumped on
+    /// every reschedule and on deferral entry so stale queued settle events
+    /// cannot bypass a later debounce window.
+    pub(crate) display_change_settle_generation: u64,
     pub(crate) drag_state: Option<DragState>,
     /// Last `(drag_hwnd, cursor_x)` where a live column reorder fired, used as
     /// directional hysteresis so uneven-width or `fit_unfocused` columns cannot
@@ -1285,6 +1289,7 @@ impl AppState {
             display_powered_off: false,
             session_locked: false,
             display_change_deferred: false,
+            display_change_settle_generation: 0,
             drag_state: None,
             last_drag_reorder_x: None,
             resize_hwnd: None,
